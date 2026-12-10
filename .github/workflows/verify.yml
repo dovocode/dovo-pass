@@ -85,8 +85,12 @@ jobs:
       # The runner image already provides the Android SDK; setup-android v3 fails
       # installing the removed legacy 'tools' package, so use sdkmanager directly.
       - run: |
+          : "${ANDROID_HOME:=/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          test -n "$SDKMANAGER"
+          export PATH="$(dirname "$SDKMANAGER"):$PATH"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager 'ndk;27.1.12297006'
+          sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.1.12297006'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @dovo/mobile exec expo prebuild --platform android --no-install

@@ -12,4 +12,5 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-clipboard-manager = "2"
-tauri-plugin-biometry = "=0.3.0-rc.3"
+# Pinned past 0.3.0-rc.3: upstream main moved to windows 0.62, matching tauri/tao.
+tauri-plugin-biometry = { git = "https://github.com/Choochmeque/tauri-plugin-biometry", rev = "5d0fd7f11edc0f60b331cdcb7793857df75d5db7" }
