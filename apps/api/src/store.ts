@@ -9,6 +9,7 @@ import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { profileSchema, type Profile, type Role } from '@dovo/core/schemas';
+import { validateMfaConfig } from './mfa';
 
 export const tokenHash = (value: string): string =>
   createHash('sha256').update(value).digest('hex');
@@ -28,6 +29,7 @@ export class Store implements OnModuleInit, OnModuleDestroy {
     max: 10,
   });
   async onModuleInit(): Promise<void> {
+    validateMfaConfig();
     await this.pool.query(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
   }
   async onModuleDestroy(): Promise<void> {

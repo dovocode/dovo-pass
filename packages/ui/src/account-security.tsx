@@ -3,6 +3,7 @@ import {
   generateRecoveryKey,
   generateSecretKey,
   type CredentialChange,
+  type MfaStatus,
   type SessionView,
   type VaultClient,
 } from '@dovo/core';
@@ -401,6 +402,220 @@ export function SessionSettings({ client, onClose }: { client: VaultClient; onCl
           <p className="error" role="alert">
             {error}
           </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+export function MfaSettings({ client, onClose }: { client: VaultClient; onClose: () => void }) {
+  const [status, setStatus] = useState<MfaStatus>(),
+    [setup, setSetup] = useState<{ secret: string; otpauthUri: string }>(),
+    [setupCode, setSetupCode] = useState(''),
+    [codes, setCodes] = useState<string[]>(),
+    [codesSaved, setCodesSaved] = useState(false),
+    [actionCode, setActionCode] = useState(''),
+    [disableCode, setDisableCode] = useState(''),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(''),
+    [notice, setNotice] = useState('');
+  const lifecycle = useRef(0);
+  async function load(generation: number) {
+    const loaded = await client.mfaStatus();
+    if (generation === lifecycle.current && client.unlocked) setStatus(loaded);
+  }
+  useEffect(() => {
+    const generation = lifecycle.current;
+    void load(generation).catch((e: unknown) => {
+      if (generation === lifecycle.current) setError(message(e));
+    });
+    return () => {
+      lifecycle.current++;
+    };
+  }, [client]);
+  async function act(action: () => Promise<void>) {
+    const generation = lifecycle.current;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await action();
+      if (generation !== lifecycle.current || !client.unlocked) return;
+      await load(generation);
+    } catch (e) {
+      if (generation === lifecycle.current) setError(message(e));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  function showCodes(loaded: string[]) {
+    setCodes(loaded);
+    setCodesSaved(false);
+    setActionCode('');
+  }
+  return (
+    <Modal title="Two-factor authentication" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          After your master password and Secret Key, sign-in also requires a code from your
+          authenticator app (or a one-time recovery code). Codes are not phishing-resistant: only
+          enter them on the real Dovo Pass sign-in screen. The server stores your authenticator
+          secret encrypted under a server key; losing that server key disables TOTP codes, but
+          recovery codes still work.
+        </p>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {notice && <p role="status">{notice}</p>}
+        {!status && !error && <p role="status">Loading…</p>}
+        {status && !status.configured && (
+          <p role="status">
+            This server has not enabled two-factor authentication (the administrator must set{' '}
+            <span className="mono">MFA_ENCRYPTION_KEY</span>).
+          </p>
+        )}
+        {status?.configured && !status.enabled && !setup && (
+          <>
+            <p className="muted">
+              Add your authenticator app, then confirm with a current code. You will get eight
+              one-time recovery codes; old codes stop working when you regenerate them.
+            </p>
+            <button
+              className="button full"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  setSetup(await client.startTotpEnrolment());
+                })
+              }
+            >
+              Set up authenticator app
+            </button>
+          </>
+        )}
+        {setup && (
+          <>
+            <label>
+              Authenticator secret key
+              <input readOnly value={setup.secret} className="mono" />
+            </label>
+            <label>
+              otpauth:// setup URI
+              <input readOnly value={setup.otpauthUri} className="mono" />
+            </label>
+            <label>
+              Setup confirmation code
+              <input
+                required
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={setupCode}
+                onChange={(e) => setSetupCode(e.target.value)}
+                disabled={busy}
+              />
+            </label>
+            <button
+              className="button full"
+              disabled={busy || !setupCode.trim()}
+              onClick={() =>
+                void act(async () => {
+                  showCodes(await client.confirmTotpEnrolment(setupCode.trim()));
+                  setSetup(undefined);
+                  setSetupCode('');
+                  setNotice('Two-factor authentication is on.');
+                })
+              }
+            >
+              Confirm authenticator setup
+            </button>
+          </>
+        )}
+        {status?.enabled && (
+          <>
+            <p role="status">
+              Two-factor authentication is on. {status.recoveryCodesRemaining} recovery codes
+              remaining.
+            </p>
+            <label>
+              Code to regenerate recovery codes
+              <input
+                value={actionCode}
+                onChange={(e) => setActionCode(e.target.value)}
+                disabled={busy}
+                autoComplete="off"
+              />
+            </label>
+            <button
+              className="button secondary full"
+              disabled={busy || !actionCode.trim()}
+              onClick={() =>
+                void act(async () => {
+                  showCodes(await client.regenerateRecoveryCodes(actionCode.trim()));
+                  setNotice('Recovery codes regenerated. Previous codes no longer work.');
+                })
+              }
+            >
+              Regenerate recovery codes
+            </button>
+            <label>
+              Code to disable two-factor authentication
+              <input
+                value={disableCode}
+                onChange={(e) => setDisableCode(e.target.value)}
+                disabled={busy}
+                autoComplete="off"
+              />
+            </label>
+            <button
+              className="button secondary full"
+              disabled={busy || !disableCode.trim()}
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    'Disable two-factor authentication? Sign-in will only need your password and Secret Key.',
+                  )
+                )
+                  return;
+                void act(async () => {
+                  await client.disableTotp(disableCode.trim());
+                  setDisableCode('');
+                  setNotice('Two-factor authentication is off.');
+                });
+              }}
+            >
+              Disable two-factor authentication
+            </button>
+          </>
+        )}
+        {codes && (
+          <div className="health-result">
+            <strong>Recovery codes — save them now</strong>
+            <p className="muted">
+              Each code works once. Store them somewhere safe and offline; they are shown only now.
+            </p>
+            <textarea readOnly rows={8} value={codes.join('\n')} className="mono" />
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={codesSaved}
+                onChange={(e) => setCodesSaved(e.target.checked)}
+                disabled={busy}
+              />
+              I saved these recovery codes somewhere safe.
+            </label>
+            <button
+              className="button full"
+              disabled={busy || !codesSaved}
+              onClick={() => {
+                setCodes(undefined);
+                onClose();
+              }}
+            >
+              Done
+            </button>
+          </div>
         )}
       </div>
     </Modal>

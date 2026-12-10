@@ -20,7 +20,12 @@ if (path.endsWith('.integration.test.ts') || path.endsWith('native-passkeys.test
   );
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/main.ts'], {
     cwd: fileURLToPath(new URL('../apps/api/', import.meta.url)),
-    env: { ...process.env, PORT: String(port) },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      // Test-only key so MFA enrolment can be exercised; production sets its own.
+      MFA_ENCRYPTION_KEY: process.env.MFA_ENCRYPTION_KEY ?? '07'.repeat(32),
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '',

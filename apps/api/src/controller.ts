@@ -13,11 +13,21 @@ import {
   ForbiddenException,
   NotFoundException,
   BadRequestException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { Store, rows, tokenHash, type Database } from './store';
+import {
+  decryptTotpSecret,
+  encryptTotpSecret,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  mfaConfigured,
+  verifyTotpCode,
+} from './mfa';
 import { ready, verifyValue, canonical, validateAccountProfile } from '@dovo/core/crypto';
 import {
   id,
@@ -46,6 +56,21 @@ const authBody = z
     metadata: sessionMetadataSchema.optional(),
   })
   .strict();
+const mfaVerifyBody = z
+  .object({
+    mfaChallengeId: id,
+    mfaToken: z.string().min(32).max(200),
+    code: z.string().min(1).max(64),
+    metadata: sessionMetadataSchema.optional(),
+  })
+  .strict();
+const mfaProofBody = z
+  .object({
+    challengeId: id,
+    signature: z.string().max(100),
+    code: z.string().min(1).max(64),
+  })
+  .strict();
 const pub = (profile: Profile) =>
   publicIdentitySchema.parse({
     id: profile.id,
@@ -71,6 +96,93 @@ export class ApiController {
   }
   private async lockVault(db: Database, vaultId: string): Promise<void> {
     await db.query('SELECT id FROM vaults WHERE id=$1 FOR UPDATE', [vaultId]);
+  }
+  private async consumeChallenge(
+    db: Database,
+    challengeId: string,
+    signature: string,
+    purpose: 'auth' | 'mfa',
+  ): Promise<{ profile: Profile; challenge: z.infer<typeof challengeSchema> } | null> {
+    const pending = (
+      await rows<{ value: unknown }>(
+        db,
+        'SELECT value FROM challenges WHERE id=$1 AND expires_at>now()',
+        [challengeId],
+      )
+    )[0];
+    if (!pending) throw new UnauthorizedException('Challenge expired or already used.');
+    const initial = challengeSchema.parse(pending.value);
+    if ((initial.purpose ?? 'auth') !== purpose)
+      throw new UnauthorizedException('Challenge expired or already used.');
+    await db.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [initial.accountId]);
+    const row = (
+      await rows<{ value: unknown }>(
+        db,
+        'DELETE FROM challenges WHERE id=$1 AND expires_at>now() RETURNING value',
+        [challengeId],
+      )
+    )[0];
+    if (!row) throw new UnauthorizedException('Challenge expired or already used.');
+    const challenge = challengeSchema.parse(row.value),
+      profile = await this.store.account(challenge.accountId, db);
+    if (purpose === 'auth' && !verifyValue('authentication', challenge, signature, profile.signKey))
+      return null;
+    return { profile, challenge };
+  }
+  private async issueSession(
+    db: Database,
+    profile: Profile,
+    metadata: z.infer<typeof sessionMetadataSchema> | undefined,
+  ): Promise<{ token: string; expiresAt: string; sessionId: string }> {
+    const token = randomBytes(32).toString('base64url'),
+      sessionId = metadata?.id ?? randomUUID(),
+      expiresAt = new Date(Date.now() + 8 * 60 * 60_000).toISOString();
+    await db.query('DELETE FROM sessions WHERE expires_at<now()');
+    await db.query(
+      'INSERT INTO sessions(token_hash,account_id,expires_at,id,created_at,last_used_at,metadata)VALUES($1,$2,$3,$4,now(),now(),$5)',
+      [tokenHash(token), profile.id, expiresAt, sessionId, metadata ?? null],
+    );
+    await this.store.audit(db, profile.id, null, 'account.sign_in');
+    return { token, expiresAt, sessionId };
+  }
+  private metadataValid(
+    profile: Profile,
+    metadata: z.infer<typeof sessionMetadataSchema> | undefined,
+  ): boolean {
+    if (!metadata) return true;
+    const { signature, ...value } = metadata;
+    return (
+      value.accountId === profile.id &&
+      verifyValue('session-metadata', value, signature, profile.signKey)
+    );
+  }
+  private async verifyMfaCode(db: Database, accountId: string, code: string): Promise<boolean> {
+    const hash = hashRecoveryCode(code),
+      recovered = await rows(
+        db,
+        'UPDATE mfa_recovery_codes SET used_at=now() WHERE account_id=$1 AND code_hash=$2 AND used_at IS NULL RETURNING code_hash',
+        [accountId, hash],
+      );
+    if (recovered.length) return true;
+    const row = (
+      await rows<{ secret_cipher: string | null }>(
+        db,
+        'SELECT secret_cipher FROM mfa_totp WHERE account_id=$1',
+        [accountId],
+      )
+    )[0];
+    if (!row?.secret_cipher || !mfaConfigured()) return false;
+    try {
+      return verifyTotpCode(decryptTotpSecret(row.secret_cipher), code);
+    } catch {
+      return false;
+    }
+  }
+  private requireMfa(): void {
+    if (!mfaConfigured())
+      throw new ServiceUnavailableException(
+        'Two-factor authentication is not configured on this server.',
+      );
   }
   @Get('health') health() {
     return { ok: true, service: 'dovo-pass', version: 1 };
@@ -139,49 +251,194 @@ export class ApiController {
     const input = authBody.parse(body);
     await ready;
     const result = await this.store.transaction(async (db) => {
-      const pending = (
-        await rows<{ value: unknown }>(
+      const consumed = await this.consumeChallenge(db, input.challengeId, input.signature, 'auth');
+      if (!consumed) return null;
+      const { profile } = consumed;
+      if (!this.metadataValid(profile, input.metadata)) return null;
+      const mfa = (
+        await rows<{ secret_cipher: string | null }>(
           db,
-          'SELECT value FROM challenges WHERE id=$1 AND expires_at>now()',
-          [input.challengeId],
+          'SELECT secret_cipher FROM mfa_totp WHERE account_id=$1',
+          [profile.id],
         )
       )[0];
-      if (!pending) throw new UnauthorizedException('Challenge expired or already used.');
-      const initial = challengeSchema.parse(pending.value);
-      await db.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [initial.accountId]);
-      const row = (
-        await rows<{ value: unknown }>(
-          db,
-          'DELETE FROM challenges WHERE id=$1 AND expires_at>now() RETURNING value',
-          [input.challengeId],
-        )
-      )[0];
-      if (!row) throw new UnauthorizedException('Challenge expired or already used.');
-      const challenge = challengeSchema.parse(row.value),
-        profile = await this.store.account(challenge.accountId, db);
-      if (!verifyValue('authentication', challenge, input.signature, profile.signKey)) return null;
-      if (input.metadata) {
-        const { signature, ...value } = input.metadata;
-        if (
-          value.accountId !== profile.id ||
-          !verifyValue('session-metadata', value, signature, profile.signKey)
-        )
-          return null;
+      if (mfa?.secret_cipher) {
+        const mfaToken = randomBytes(32).toString('base64url'),
+          mfaChallengeId = randomUUID(),
+          value = {
+            id: mfaChallengeId,
+            accountId: profile.id,
+            nonce: randomBytes(32).toString('base64url'),
+            expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+            purpose: 'mfa' as const,
+            secretHash: tokenHash(mfaToken),
+          };
+        await db.query(
+          'INSERT INTO challenges(id,account_id,value,expires_at) VALUES($1,$2,$3,$4)',
+          [value.id, value.accountId, value, value.expiresAt],
+        );
+        return { mfaRequired: true as const, mfaChallengeId, mfaToken };
       }
-      const token = randomBytes(32).toString('base64url'),
-        sessionId = input.metadata?.id ?? randomUUID(),
-        expiresAt = new Date(Date.now() + 8 * 60 * 60_000).toISOString();
-      await db.query('DELETE FROM sessions WHERE expires_at<now()');
-      await db.query(
-        'INSERT INTO sessions(token_hash,account_id,expires_at,id,created_at,last_used_at,metadata)VALUES($1,$2,$3,$4,now(),now(),$5)',
-        [tokenHash(token), profile.id, expiresAt, sessionId, input.metadata ?? null],
-      );
-      await this.store.audit(db, profile.id, null, 'account.sign_in');
-      return { token, expiresAt, sessionId };
+      return this.issueSession(db, profile, input.metadata);
     });
     if (!result)
       throw new UnauthorizedException('Invalid authentication proof or session metadata.');
     return result;
+  }
+  @Post('auth/mfa/verify') async verifyMfa(@Body() body: unknown) {
+    const input = mfaVerifyBody.parse(body);
+    await ready;
+    const result = await this.store.transaction(async (db) => {
+      const consumed = await this.consumeChallenge(db, input.mfaChallengeId, '', 'mfa');
+      if (!consumed) throw new UnauthorizedException('Invalid authenticator challenge.');
+      const { profile, challenge } = consumed,
+        expected = challenge.secretHash
+          ? Buffer.from(challenge.secretHash, 'hex')
+          : Buffer.alloc(0),
+        actual = Buffer.from(tokenHash(input.mfaToken), 'hex');
+      if (
+        !challenge.secretHash ||
+        expected.length !== actual.length ||
+        !timingSafeEqual(expected, actual)
+      )
+        throw new UnauthorizedException('Invalid authenticator challenge.');
+      if (!(await this.verifyMfaCode(db, profile.id, input.code)))
+        throw new UnauthorizedException('Invalid authenticator code.');
+      if (!this.metadataValid(profile, input.metadata)) return null;
+      return this.issueSession(db, profile, input.metadata);
+    });
+    if (!result)
+      throw new UnauthorizedException('Invalid authentication proof or session metadata.');
+    return result;
+  }
+  @Get('account/mfa/status') async mfaStatus(@Req() request: Request) {
+    const user = await this.user(request);
+    if (!mfaConfigured())
+      return { configured: false, enabled: false, pending: false, recoveryCodesRemaining: 0 };
+    const row = (
+      await rows<{ secret_cipher: string | null; pending_cipher: string | null }>(
+        this.store.pool,
+        'SELECT secret_cipher,pending_cipher FROM mfa_totp WHERE account_id=$1',
+        [user],
+      )
+    )[0];
+    const remaining = (
+      await rows<{ count: number }>(
+        this.store.pool,
+        'SELECT count(*)::int AS count FROM mfa_recovery_codes WHERE account_id=$1 AND used_at IS NULL',
+        [user],
+      )
+    )[0]!.count;
+    return {
+      configured: true,
+      enabled: Boolean(row?.secret_cipher),
+      pending: Boolean(row?.pending_cipher),
+      recoveryCodesRemaining: remaining,
+    };
+  }
+  @Post('account/mfa/totp/start') async startTotp(@Req() request: Request) {
+    const user = await this.user(request);
+    this.requireMfa();
+    const [profile, secret] = [await this.store.account(user), generateTotpSecret()];
+    await this.store.pool.query(
+      `INSERT INTO mfa_totp(account_id,pending_cipher) VALUES($1,$2)
+       ON CONFLICT(account_id) DO UPDATE SET pending_cipher=EXCLUDED.pending_cipher`,
+      [user, encryptTotpSecret(secret)],
+    );
+    const label = encodeURIComponent(`Dovo Pass:${profile.email}`);
+    return {
+      secret,
+      otpauthUri: `otpauth://totp/${label}?secret=${secret}&issuer=Dovo%20Pass`,
+    };
+  }
+  @Post('account/mfa/totp/confirm') async confirmTotp(
+    @Req() request: Request,
+    @Body() body: unknown,
+  ) {
+    const user = await this.user(request);
+    this.requireMfa();
+    const { code } = z
+      .object({ code: z.string().min(1).max(64) })
+      .strict()
+      .parse(body);
+    return this.store.transaction(async (db) => {
+      await db.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [user]);
+      const row = (
+        await rows<{ pending_cipher: string | null }>(
+          db,
+          'SELECT pending_cipher FROM mfa_totp WHERE account_id=$1 FOR UPDATE',
+          [user],
+        )
+      )[0];
+      if (!row?.pending_cipher)
+        throw new BadRequestException('No pending authenticator setup. Start setup again.');
+      let secret: string;
+      try {
+        secret = decryptTotpSecret(row.pending_cipher);
+      } catch {
+        throw new BadRequestException('Authenticator setup has expired. Start setup again.');
+      }
+      if (!verifyTotpCode(secret, code))
+        throw new UnauthorizedException('That authenticator code is not correct.');
+      const codes = generateRecoveryCodes();
+      await db.query('DELETE FROM mfa_recovery_codes WHERE account_id=$1', [user]);
+      for (const recoveryCode of codes)
+        await db.query('INSERT INTO mfa_recovery_codes(account_id,code_hash)VALUES($1,$2)', [
+          user,
+          hashRecoveryCode(recoveryCode),
+        ]);
+      await db.query(
+        'UPDATE mfa_totp SET secret_cipher=pending_cipher,pending_cipher=NULL WHERE account_id=$1',
+        [user],
+      );
+      await this.store.audit(db, user, null, 'account.mfa_enabled');
+      return { recoveryCodes: codes };
+    });
+  }
+  @Post('account/mfa/recovery-codes') async regenerateRecoveryCodes(
+    @Req() request: Request,
+    @Body() body: unknown,
+  ) {
+    const user = await this.user(request);
+    this.requireMfa();
+    const input = mfaProofBody.parse(body);
+    await ready;
+    return this.store.transaction(async (db) => {
+      const consumed = await this.consumeChallenge(db, input.challengeId, input.signature, 'auth');
+      if (!consumed || consumed.profile.id !== user)
+        throw new UnauthorizedException('Invalid authentication proof.');
+      if (!(await this.verifyMfaCode(db, user, input.code)))
+        throw new UnauthorizedException('Invalid authenticator code.');
+      const codes = generateRecoveryCodes();
+      await db.query('DELETE FROM mfa_recovery_codes WHERE account_id=$1', [user]);
+      for (const recoveryCode of codes)
+        await db.query('INSERT INTO mfa_recovery_codes(account_id,code_hash)VALUES($1,$2)', [
+          user,
+          hashRecoveryCode(recoveryCode),
+        ]);
+      await this.store.audit(db, user, null, 'account.mfa_recovery_codes_regenerated');
+      return { recoveryCodes: codes };
+    });
+  }
+  @Post('account/mfa/totp/disable') async disableTotp(
+    @Req() request: Request,
+    @Body() body: unknown,
+  ) {
+    const user = await this.user(request);
+    this.requireMfa();
+    const input = mfaProofBody.parse(body);
+    await ready;
+    await this.store.transaction(async (db) => {
+      const consumed = await this.consumeChallenge(db, input.challengeId, input.signature, 'auth');
+      if (!consumed || consumed.profile.id !== user)
+        throw new UnauthorizedException('Invalid authentication proof.');
+      if (!(await this.verifyMfaCode(db, user, input.code)))
+        throw new UnauthorizedException('Invalid authenticator code.');
+      await db.query('DELETE FROM mfa_totp WHERE account_id=$1', [user]);
+      await db.query('DELETE FROM mfa_recovery_codes WHERE account_id=$1', [user]);
+      await this.store.audit(db, user, null, 'account.mfa_disabled');
+    });
+    return { ok: true };
   }
   @Post('auth/logout') async logout(@Req() request: Request) {
     await this.user(request);

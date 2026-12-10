@@ -61,6 +61,7 @@ import {
   type Totp,
   type CredentialChange,
   type SessionView,
+  type MfaStatus,
 } from '@dovo/core';
 import { z } from 'zod';
 import { Autofill, type AutofillStatus } from './src/autofill';
@@ -249,6 +250,7 @@ function VaultApp() {
       | 'health'
       | 'credentials'
       | 'sessions'
+      | 'mfa'
       | null
     >(null),
     [newVault, setNewVault] = useState('');
@@ -282,6 +284,37 @@ function VaultApp() {
     pendingUnlock = useRef<VaultClient | null>(null),
     unlockAttempt = useRef(0),
     lastActive = useRef(Date.now());
+  const [mfaPromptOpen, setMfaPromptOpen] = useState(false),
+    [mfaCodeInput, setMfaCodeInput] = useState('');
+  const mfaPendingRef = useRef<{
+    resolve: (code: string) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
+  function promptMfaCode(): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      mfaPendingRef.current = {
+        resolve: (code) => {
+          mfaPendingRef.current = null;
+          setMfaPromptOpen(false);
+          resolve(code);
+        },
+        reject: (error) => {
+          mfaPendingRef.current = null;
+          setMfaPromptOpen(false);
+          reject(error);
+        },
+      };
+      setMfaCodeInput('');
+      setMfaPromptOpen(true);
+    });
+  }
+  function submitMfaCode() {
+    const pending = mfaPendingRef.current;
+    if (pending && mfaCodeInput.trim()) pending.resolve(mfaCodeInput.trim());
+  }
+  function cancelMfaPrompt() {
+    mfaPendingRef.current?.reject(new Error('Authenticator verification cancelled.'));
+  }
   useEffect(() => {
     void Promise.all([
       LocalAuthentication.hasHardwareAsync(),
@@ -311,6 +344,7 @@ function VaultApp() {
       .catch((e) => setError(message(e)));
   }, []);
   function lock() {
+    cancelMfaPrompt();
     unlockAttempt.current++;
     pendingUnlock.current?.lock();
     pendingUnlock.current = null;
@@ -373,6 +407,7 @@ function VaultApp() {
     }
   }
   function unlocked(c: VaultClient) {
+    c.mfaPrompt = promptMfaCode;
     active.current = c;
     setClient(c);
     setVaults(c.vaults);
@@ -391,6 +426,7 @@ function VaultApp() {
       Platform.OS === 'ios' ? 'iOS app' : 'Android app',
     );
     pendingUnlock.current = c;
+    c.mfaPrompt = promptMfaCode;
     try {
       if (mode === 'create') {
         if (!saved) throw new Error('Save your Emergency Kit first.');
@@ -431,6 +467,7 @@ function VaultApp() {
       Platform.OS === 'ios' ? 'iOS app' : 'Android app',
     );
     pendingUnlock.current = c;
+    c.mfaPrompt = promptMfaCode;
     try {
       await c.resumeDevice(value.identity);
       if (attempt !== unlockAttempt.current) throw new Error('Unlock was interrupted.');
@@ -442,6 +479,26 @@ function VaultApp() {
       if (pendingUnlock.current === c) pendingUnlock.current = null;
     }
   }
+  const mfaPromptFields = (
+    <>
+      <Text style={s.muted}>
+        This account requires a second factor. Enter a current authenticator-app code or a one-time
+        recovery code.
+      </Text>
+      <Input
+        label="Authenticator or recovery code"
+        value={mfaCodeInput}
+        onChangeText={setMfaCodeInput}
+        placeholder="123456 or XXXX-XXXX-XXXX"
+      />
+      <Button disabled={!mfaCodeInput.trim()} onPress={submitMfaCode}>
+        Verify and sign in
+      </Button>
+      <Button secondary onPress={cancelMfaPrompt}>
+        Cancel
+      </Button>
+    </>
+  );
   if (!client)
     return (
       <SafeAreaView style={s.safe}>
@@ -574,6 +631,12 @@ function VaultApp() {
                     ? 'Recover my account'
                     : 'Unlock vault'}
             </Button>
+            {mfaPromptOpen && (
+              <View style={s.card}>
+                <Text style={s.cardTitle}>Authenticator code</Text>
+                {mfaPromptFields}
+              </View>
+            )}
             {biometric && (
               <Button secondary disabled={busy} onPress={() => void act(deviceUnlock)}>
                 Unlock with {deviceAuthentication.label}
@@ -919,6 +982,11 @@ function VaultApp() {
           }}
         />
       )}
+      {mfaPromptOpen && (
+        <Sheet title="Authenticator code" onClose={cancelMfaPrompt}>
+          {mfaPromptFields}
+        </Sheet>
+      )}
       {sheet === 'credentials' && (
         <CredentialSettings
           client={client}
@@ -927,6 +995,7 @@ function VaultApp() {
         />
       )}
       {sheet === 'sessions' && <SessionSettings client={client} onClose={() => setSheet(null)} />}
+      {sheet === 'mfa' && <MobileMfaSettings client={client} onClose={() => setSheet(null)} />}
       {sheet === 'settings' && (
         <Sheet title="Account & security" onClose={() => setSheet(null)}>
           <Text style={s.cardTitle}>{client.profile.email}</Text>
@@ -991,6 +1060,9 @@ function VaultApp() {
           </Button>
           <Button secondary onPress={() => setSheet('sessions')}>
             Manage server sessions
+          </Button>
+          <Button secondary onPress={() => setSheet('mfa')}>
+            Two-factor authentication
           </Button>
           <Text style={s.label}>SYSTEM PASSWORDS &amp; PASSKEYS</Text>
           <Text style={s.muted}>
@@ -1184,6 +1256,205 @@ function VaultApp() {
         </View>
       )}
     </SafeAreaView>
+  );
+}
+function MobileMfaSettings({ client, onClose }: { client: VaultClient; onClose: () => void }) {
+  const [status, setStatus] = useState<MfaStatus>(),
+    [setup, setSetup] = useState<{ secret: string; otpauthUri: string }>(),
+    [setupCode, setSetupCode] = useState(''),
+    [codes, setCodes] = useState<string[]>(),
+    [codesSaved, setCodesSaved] = useState(false),
+    [actionCode, setActionCode] = useState(''),
+    [disableCode, setDisableCode] = useState(''),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(''),
+    [notice, setNotice] = useState('');
+  const lifecycle = useRef(0);
+  async function load(generation: number) {
+    const loaded = await client.mfaStatus();
+    if (generation === lifecycle.current && client.unlocked) setStatus(loaded);
+  }
+  useEffect(() => {
+    const generation = lifecycle.current;
+    void load(generation).catch((e: unknown) => {
+      if (generation === lifecycle.current) setError(message(e));
+    });
+    return () => {
+      lifecycle.current++;
+    };
+  }, [client]);
+  async function act(action: () => Promise<void>) {
+    const generation = lifecycle.current;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await action();
+      if (generation !== lifecycle.current || !client.unlocked) return;
+      await load(generation);
+    } catch (e) {
+      if (generation === lifecycle.current) setError(message(e));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  function showCodes(loaded: string[]) {
+    setCodes(loaded);
+    setCodesSaved(false);
+    setActionCode('');
+  }
+  return (
+    <Sheet title="Two-factor authentication" onClose={onClose} canClose={!busy}>
+      <Text style={s.muted}>
+        After your master password and Secret Key, sign-in also requires a code from your
+        authenticator app (or a one-time recovery code). Codes are not phishing-resistant: only
+        enter them on the real Dovo Pass sign-in screen.
+      </Text>
+      {!!error && (
+        <Text accessibilityRole="alert" style={s.error}>
+          {error}
+        </Text>
+      )}
+      {!!notice && <Text style={s.muted}>{notice}</Text>}
+      {!status && !error && <Text style={s.muted}>Loading…</Text>}
+      {status && !status.configured && (
+        <Text style={s.muted}>
+          This server has not enabled two-factor authentication (the administrator must set
+          MFA_ENCRYPTION_KEY).
+        </Text>
+      )}
+      {status?.configured && !status.enabled && !setup && (
+        <>
+          <Text style={s.muted}>
+            Add your authenticator app, then confirm with a current code. You will get eight
+            one-time recovery codes.
+          </Text>
+          <Button
+            disabled={busy}
+            onPress={() =>
+              void act(async () => {
+                setSetup(await client.startTotpEnrolment());
+              })
+            }
+          >
+            Set up authenticator app
+          </Button>
+        </>
+      )}
+      {!!setup && (
+        <>
+          <Input
+            label="Authenticator secret key"
+            value={setup.secret}
+            onChangeText={() => {}}
+            editable={false}
+          />
+          <Input
+            label="otpauth:// setup URI"
+            value={setup.otpauthUri}
+            onChangeText={() => {}}
+            editable={false}
+          />
+          <Input label="Setup confirmation code" value={setupCode} onChangeText={setSetupCode} />
+          <Button
+            disabled={busy || !setupCode.trim()}
+            onPress={() =>
+              void act(async () => {
+                showCodes(await client.confirmTotpEnrolment(setupCode.trim()));
+                setSetup(undefined);
+                setSetupCode('');
+                setNotice('Two-factor authentication is on.');
+              })
+            }
+          >
+            Confirm authenticator setup
+          </Button>
+        </>
+      )}
+      {!!status?.enabled && (
+        <>
+          <Text style={s.muted}>
+            Two-factor authentication is on. {status.recoveryCodesRemaining} recovery codes
+            remaining.
+          </Text>
+          <Input
+            label="Code to regenerate recovery codes"
+            value={actionCode}
+            onChangeText={setActionCode}
+          />
+          <Button
+            secondary
+            disabled={busy || !actionCode.trim()}
+            onPress={() =>
+              void act(async () => {
+                showCodes(await client.regenerateRecoveryCodes(actionCode.trim()));
+                setNotice('Recovery codes regenerated. Previous codes no longer work.');
+              })
+            }
+          >
+            Regenerate recovery codes
+          </Button>
+          <Input
+            label="Code to disable two-factor authentication"
+            value={disableCode}
+            onChangeText={setDisableCode}
+          />
+          <Button
+            secondary
+            disabled={busy || !disableCode.trim()}
+            onPress={() =>
+              Alert.alert(
+                'Disable two-factor authentication?',
+                'Sign-in will only need your master password and Secret Key.',
+                [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Disable',
+                    style: 'destructive',
+                    onPress: () =>
+                      void act(async () => {
+                        await client.disableTotp(disableCode.trim());
+                        setDisableCode('');
+                        setNotice('Two-factor authentication is off.');
+                      }),
+                  },
+                ],
+              )
+            }
+          >
+            Disable two-factor authentication
+          </Button>
+        </>
+      )}
+      {!!codes && (
+        <>
+          <Text style={s.cardTitle}>Recovery codes — save them now</Text>
+          <Text style={s.muted}>
+            Each code works once. Store them somewhere safe and offline; they are shown only now.
+          </Text>
+          <Input
+            label="Recovery codes"
+            value={codes.join('\n')}
+            onChangeText={() => {}}
+            editable={false}
+            multiline
+          />
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: codesSaved }}
+            disabled={busy}
+            onPress={() => setCodesSaved(!codesSaved)}
+          >
+            <Text style={s.muted}>
+              {codesSaved ? '☑' : '☐'} I saved these recovery codes somewhere safe.
+            </Text>
+          </Pressable>
+          <Button disabled={busy || !codesSaved} onPress={onClose}>
+            Done
+          </Button>
+        </>
+      )}
+    </Sheet>
   );
 }
 function CredentialSettings({

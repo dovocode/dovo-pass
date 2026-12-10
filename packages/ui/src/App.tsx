@@ -75,7 +75,7 @@ import {
 import { browserCache } from './cache';
 import { getDeviceUnlock, type DeviceUnlockStatus } from './device-unlock';
 import { Modal } from './modal';
-import { CredentialSettings, SessionSettings } from './account-security';
+import { CredentialSettings, MfaSettings, SessionSettings } from './account-security';
 
 export interface BrowserIntegration {
   authorizeServer?(url: string): Promise<void>;
@@ -216,6 +216,45 @@ function DeviceUnlockSettings({ client }: { client: VaultClient }) {
     </div>
   );
 }
+function MfaPromptModal({
+  onSubmit,
+  onCancel,
+}: {
+  onSubmit: (code: string) => void;
+  onCancel: () => void;
+}) {
+  const [code, setCode] = useState('');
+  return (
+    <Modal title="Authenticator code" onClose={onCancel}>
+      <form
+        className="modal-body"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (code.trim()) onSubmit(code.trim());
+        }}
+      >
+        <p className="muted">
+          This account requires a second factor. Enter a current authenticator-app code or a
+          one-time recovery code.
+        </p>
+        <label>
+          Authenticator or recovery code
+          <input
+            required
+            autoFocus
+            autoComplete="one-time-code"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            placeholder="123456 or XXXX-XXXX-XXXX"
+          />
+        </label>
+        <button className="button full" type="submit" disabled={!code.trim()}>
+          Verify and sign in
+        </button>
+      </form>
+    </Modal>
+  );
+}
 function ItemHistoryModal({
   client,
   vaultId,
@@ -315,12 +354,14 @@ function Auth({
   browser,
   initialMode = 'create',
   clientName,
+  promptMfa,
 }: {
   defaultApiUrl: string;
   onUnlock: (client: VaultClient) => void;
   browser?: BrowserIntegration;
   initialMode?: 'create' | 'login';
   clientName: string;
+  promptMfa?: () => Promise<string>;
 }) {
   const [mode, setMode] = useState<'create' | 'login' | 'recover'>(initialMode),
     [email, setEmail] = useState(''),
@@ -374,6 +415,7 @@ function Auth({
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       if (operation !== attempt.current) throw new Error('Unlock was interrupted.');
       client = new VaultClient(api, browserCache, false, clientName);
+      client.mfaPrompt = promptMfa;
       pendingClient.current = client;
       if (mode === 'create') {
         if (!saved) throw new Error('Save your Emergency Kit before creating your account.');
@@ -407,6 +449,7 @@ function Auth({
       if (operation !== attempt.current) throw new Error('Unlock was interrupted.');
       await browser?.authorizeServer?.(payload.apiUrl);
       client = new VaultClient(payload.apiUrl, browserCache, false, clientName);
+      client.mfaPrompt = promptMfa;
       pendingClient.current = client;
       await client.resumeDevice(payload.identity);
       if (operation !== attempt.current) throw new Error('Unlock was interrupted.');
@@ -655,6 +698,7 @@ export function App({
       | 'health'
       | 'credentials'
       | 'sessions'
+      | 'mfa'
       | null
     >(null),
     [error, setError] = useState(''),
@@ -667,10 +711,35 @@ export function App({
     navigationToggle = useRef<HTMLButtonElement>(null),
     navigationPanel = useRef<HTMLElement>(null);
   const activeClient = useRef<VaultClient | null>(null);
+  const [mfaRequest, setMfaRequest] = useState<{
+    resolve: (code: string) => void;
+    reject: (error: Error) => void;
+  } | null>(null);
+  function promptMfa(): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      setMfaRequest({
+        resolve: (code) => {
+          setMfaRequest(null);
+          resolve(code);
+        },
+        reject: (error) => {
+          setMfaRequest(null);
+          reject(error);
+        },
+      });
+    });
+  }
+  const mfaPromptModal = mfaRequest && (
+    <MfaPromptModal
+      onSubmit={(code) => mfaRequest.resolve(code)}
+      onCancel={() => mfaRequest.reject(new Error('Authenticator verification cancelled.'))}
+    />
+  );
   function refresh(c = client) {
     if (c?.unlocked) setVaults(c.vaults);
   }
   function unlock(c: VaultClient) {
+    c.mfaPrompt = promptMfa;
     activeClient.current = c;
     setClient(c);
     setVaults(c.vaults);
@@ -768,15 +837,25 @@ export function App({
   }
   if (!client)
     return (
-      <Auth
-        defaultApiUrl={defaultApiUrl}
-        onUnlock={unlock}
-        browser={browser}
-        initialMode={renderUnlocked ? 'login' : 'create'}
-        clientName={clientName}
-      />
+      <>
+        <Auth
+          defaultApiUrl={defaultApiUrl}
+          onUnlock={unlock}
+          browser={browser}
+          initialMode={renderUnlocked ? 'login' : 'create'}
+          clientName={clientName}
+          promptMfa={promptMfa}
+        />
+        {mfaPromptModal}
+      </>
     );
-  if (renderUnlocked) return renderUnlocked(client, lock);
+  if (renderUnlocked)
+    return (
+      <>
+        {renderUnlocked(client, lock)}
+        {mfaPromptModal}
+      </>
+    );
   const collection: ItemCollection =
     kindFilter === 'archive' || kindFilter === 'trash' ? kindFilter : 'active';
   const entries = vaults.flatMap((v) => v.items.map((item) => ({ item, vault: v }))),
@@ -1581,6 +1660,7 @@ export function App({
           </section>
         </div>
       </main>
+      {mfaPromptModal}
       {historyItem && (
         <ItemHistoryModal
           client={client}
@@ -1680,6 +1760,7 @@ export function App({
         />
       )}
       {modal === 'sessions' && <SessionSettings client={client} onClose={() => setModal(null)} />}
+      {modal === 'mfa' && <MfaSettings client={client} onClose={() => setModal(null)} />}
       {modal === 'settings' && (
         <Modal title="Account & security" onClose={() => setModal(null)}>
           <div className="modal-body">
@@ -1717,8 +1798,8 @@ export function App({
               ))}
             </div>
             <p className="muted">
-              Your vault locks after 5 minutes of inactivity. Losing your master password and Secret
-              Key can make your data unrecoverable.
+              Your vault locks after 5 minutes of inactivity. If you lose your master password and
+              Secret Key, you can recover the account with the Recovery Key from your Emergency Kit.
             </p>
             <DeviceUnlockSettings client={client} />
             <button className="button secondary full" onClick={() => setModal('credentials')}>
@@ -1726,6 +1807,9 @@ export function App({
             </button>
             <button className="button secondary full" onClick={() => setModal('sessions')}>
               Manage server sessions
+            </button>
+            <button className="button secondary full" onClick={() => setModal('mfa')}>
+              Two-factor authentication
             </button>
             <button className="button secondary full" onClick={() => setModal('health')}>
               <Shield size={16} />

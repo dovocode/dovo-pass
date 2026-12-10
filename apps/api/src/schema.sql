@@ -43,6 +43,17 @@ CREATE TABLE IF NOT EXISTS blobs (
   id uuid PRIMARY KEY, item_id uuid NOT NULL REFERENCES records(id) ON DELETE CASCADE,
   value jsonb NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mfa_totp (
+  account_id uuid PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  secret_cipher text, pending_cipher text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
+  account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  code_hash text NOT NULL, used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(account_id, code_hash)
+);
 CREATE TABLE IF NOT EXISTS agents (
   id uuid PRIMARY KEY, owner_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   name text, metadata jsonb, box_key text NOT NULL, token_hash text NOT NULL UNIQUE

@@ -1,4 +1,5 @@
 import { test, expect, chromium, type Page } from '@playwright/test';
+import { totpCode, type Totp } from '../../packages/core/src/index';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, readFile, cp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -224,6 +225,53 @@ test('restores an earlier item revision from encrypted history', async ({ page }
   await dialog.getByRole('button', { name: 'Restore this revision', exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByText('VERSION-ONE', { exact: true })).toBeVisible();
+});
+
+test('enrols in TOTP two-factor authentication and requires a code at sign-in', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const account = await create(page);
+  await page.getByRole('button', { name: 'Account & security', exact: true }).click();
+  await page.getByRole('button', { name: 'Two-factor authentication', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Two-factor authentication', exact: true });
+  await dialog.getByRole('button', { name: 'Set up authenticator app', exact: true }).click();
+  const secret = await dialog.getByLabel('Authenticator secret key', { exact: true }).inputValue();
+  expect(secret).toMatch(/^[A-Z2-7]{32}$/);
+  const codeNow = (): string =>
+    totpCode({
+      secret,
+      issuer: 'Dovo Pass',
+      account: account.email,
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+    } satisfies Totp).code;
+  const wrongNow = (): string => String((Number(codeNow()) + 1) % 1_000_000).padStart(6, '0');
+  await dialog.getByLabel('Setup confirmation code', { exact: true }).fill(codeNow());
+  await dialog.getByRole('button', { name: 'Confirm authenticator setup', exact: true }).click();
+  await expect(dialog.getByText(/Recovery codes — save them now/)).toBeVisible();
+  const codes = (await dialog.locator('textarea').inputValue()).split('\n');
+  expect(codes).toHaveLength(8);
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await page.getByRole('button', { name: 'Lock vault', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByLabel('Email address', { exact: true }).fill(account.email);
+  await page.getByLabel('Master password', { exact: true }).fill(account.password);
+  await page.getByLabel('Your personal Secret Key', { exact: true }).fill(account.secret);
+  await page.getByRole('button', { name: 'Unlock Dovo Pass', exact: true }).click();
+  const prompt = page.getByRole('dialog', { name: 'Authenticator code', exact: true });
+  await expect(prompt).toBeVisible();
+  await prompt.getByLabel('Authenticator or recovery code', { exact: true }).fill(wrongNow());
+  await prompt.getByRole('button', { name: 'Verify and sign in', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('authenticator code');
+  await page.getByRole('button', { name: 'Unlock Dovo Pass', exact: true }).click();
+  await expect(prompt).toBeVisible();
+  await prompt.getByLabel('Authenticator or recovery code', { exact: true }).fill(codeNow());
+  await prompt.getByRole('button', { name: 'Verify and sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /^All items/ })).toBeVisible();
 });
 
 test('manages encrypted session names, ends individual and other sessions and permits explicit sign-in again', async ({

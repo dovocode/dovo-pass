@@ -29,6 +29,11 @@ import {
   itemHistorySchema,
   credentialChangeSchema,
   sessionsSchema,
+  mfaStatusSchema,
+  totpStartSchema,
+  recoveryCodesSchema,
+  authChallengeResponseSchema,
+  type MfaStatus,
   type CredentialChange,
   type Bundle,
   type Item,
@@ -140,6 +145,7 @@ export class VaultClient {
   private blobs: Record<string, EncryptedBlob> = {};
   private generation = 0;
   online = true;
+  mfaPrompt?: () => Promise<string>;
   constructor(
     apiUrl: string,
     private readonly cache: Cache,
@@ -227,16 +233,33 @@ export class VaultClient {
       auth: false,
     });
     this.assertActive(generation);
-    const result = await this.request('/auth/verify', authResponseSchema, {
+    const metadata = encryptSessionMetadata(uuid(), this.sessionName, identity);
+    const first = await this.request('/auth/verify', authChallengeResponseSchema, {
       method: 'POST',
       body: {
         challengeId: challenge.id,
         signature: signValue('authentication', challenge, identity),
-        metadata: encryptSessionMetadata(uuid(), this.sessionName, identity),
+        metadata,
       },
       auth: false,
     });
     this.assertActive(generation);
+    let result = first;
+    if (first.mfaRequired) {
+      if (!first.mfaChallengeId || !first.mfaToken || !this.mfaPrompt)
+        throw new Error(
+          'This account requires an authenticator code. Open Dovo Pass interactively to sign in.',
+        );
+      const code = await this.mfaPrompt();
+      this.assertActive(generation);
+      result = await this.request('/auth/mfa/verify', authResponseSchema, {
+        method: 'POST',
+        body: { mfaChallengeId: first.mfaChallengeId, mfaToken: first.mfaToken, code, metadata },
+        auth: false,
+      });
+      this.assertActive(generation);
+    }
+    if (!result.token) throw new Error('The server did not return a session token.');
     this.token = result.token;
     this.sessionId = result.sessionId ?? null;
     this.online = true;
@@ -419,6 +442,55 @@ export class VaultClient {
     );
     this.assertActive(generation);
     return result.revoked;
+  }
+  private async mfaProof(
+    code: string,
+  ): Promise<{ challengeId: string; signature: string; code: string }> {
+    const generation = this.generation,
+      identity = this.active();
+    await this.ensureSession();
+    const challenge = await this.request('/auth/challenge', challengeSchema, {
+      method: 'POST',
+      body: { accountId: identity.public.id },
+      auth: false,
+    });
+    this.assertActive(generation);
+    return {
+      challengeId: challenge.id,
+      signature: signValue('authentication', challenge, identity),
+      code,
+    };
+  }
+  async mfaStatus(): Promise<MfaStatus> {
+    await this.ensureSession();
+    return this.request('/account/mfa/status', mfaStatusSchema);
+  }
+  async startTotpEnrolment(): Promise<{ secret: string; otpauthUri: string }> {
+    await this.ensureSession();
+    return this.request('/account/mfa/totp/start', totpStartSchema, { method: 'POST', body: {} });
+  }
+  async confirmTotpEnrolment(code: string): Promise<string[]> {
+    await this.ensureSession();
+    const result = await this.request('/account/mfa/totp/confirm', recoveryCodesSchema, {
+      method: 'POST',
+      body: { code },
+    });
+    return result.recoveryCodes;
+  }
+  async regenerateRecoveryCodes(code: string): Promise<string[]> {
+    const proof = await this.mfaProof(code);
+    const result = await this.request('/account/mfa/recovery-codes', recoveryCodesSchema, {
+      method: 'POST',
+      body: proof,
+    });
+    return result.recoveryCodes;
+  }
+  async disableTotp(code: string): Promise<void> {
+    const proof = await this.mfaProof(code);
+    await this.request('/account/mfa/totp/disable', z.object({ ok: z.boolean() }), {
+      method: 'POST',
+      body: proof,
+    });
   }
   private async persist(): Promise<void> {
     if (this.bundle)

@@ -40,7 +40,39 @@ export const credentialChangeSchema = z
   .strict();
 export type CredentialChange = z.infer<typeof credentialChangeSchema>;
 export const challengeSchema = z
-  .object({ id, accountId: id, nonce: b64.max(100), expiresAt: z.iso.datetime() })
+  .object({
+    id,
+    accountId: id,
+    nonce: b64.max(100),
+    expiresAt: z.iso.datetime(),
+    purpose: z.enum(['auth', 'mfa']).optional(),
+    secretHash: z.string().max(200).optional(),
+  })
+  .strict();
+export const mfaStatusSchema = z
+  .object({
+    configured: z.boolean(),
+    enabled: z.boolean(),
+    pending: z.boolean(),
+    recoveryCodesRemaining: z.number().int().nonnegative(),
+  })
+  .strict();
+export type MfaStatus = z.infer<typeof mfaStatusSchema>;
+export const totpStartSchema = z
+  .object({ secret: z.string().min(16).max(64), otpauthUri: z.string().max(500) })
+  .strict();
+export const recoveryCodesSchema = z
+  .object({ recoveryCodes: z.array(z.string().max(30)).min(1).max(20) })
+  .strict();
+export const authChallengeResponseSchema = z
+  .object({
+    token: b64.max(100).optional(),
+    expiresAt: z.iso.datetime().optional(),
+    sessionId: id.optional(),
+    mfaRequired: z.boolean().optional(),
+    mfaChallengeId: id.optional(),
+    mfaToken: z.string().min(32).max(200).optional(),
+  })
   .strict();
 export const authResponseSchema = z.object({
   token: b64.max(100),

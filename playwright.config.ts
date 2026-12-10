@@ -11,7 +11,8 @@ export default defineConfig({
   webServer: [
     {
       command: 'pnpm --filter @dovo/api dev',
-      env: { PORT: '3001' },
+      // Test-only MFA key for local e2e; production sets its own MFA_ENCRYPTION_KEY.
+      env: { PORT: '3001', MFA_ENCRYPTION_KEY: '07'.repeat(32) },
       url: 'http://localhost:3001/health',
       reuseExistingServer: !process.env.CI || process.env.DOVO_REUSE_API === '1',
     },
