@@ -3129,7 +3129,7 @@ function ImportVault({
       try {
         next = await prepareImport(
           format,
-          format === '1password-1pux' ? bytes : decodeImportFile(bytes),
+          format === '1password-1pux' || format === 'proton-zip' ? bytes : decodeImportFile(bytes),
           { password, secretKey },
         );
       } finally {
@@ -3228,9 +3228,11 @@ function ImportVault({
                 accept={
                   format === 'dovo-backup'
                     ? '.json'
-                    : format === '1password-1pux'
-                      ? '.1pux,.zip'
-                      : '.csv'
+                    : format === '1password-csv' ||
+                        format === 'proton-csv' ||
+                        format === 'browser-csv'
+                      ? '.csv'
+                      : '.1pux,.zip'
                 }
                 disabled={busy}
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
@@ -3265,9 +3267,9 @@ function ImportVault({
                   />
                 </label>
               </>
-            ) : format === '1password-1pux' ? (
+            ) : format === '1password-1pux' || format === 'proton-zip' ? (
               <p className="muted">
-                1PUX exports contain plaintext secrets, including document files. Keep the source
+                ZIP exports contain plaintext secrets, including document files. Keep the source
                 only as long as needed to verify migration.
               </p>
             ) : (

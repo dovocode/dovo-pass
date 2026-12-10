@@ -479,3 +479,163 @@ describe('1Password 1PUX parsing', () => {
     expect((stringError as Error).message).toContain('ZIP file');
   });
 });
+describe('Proton Pass ZIP import', () => {
+  it('maps logins, notes, cards and custom items with attachments', async () => {
+    const pdf = new TextEncoder().encode('PROTON-PDF-BYTES');
+    const plan = await prepareImport(
+      'proton-zip',
+      zipSync({
+        'Proton Pass/data.json': strToU8(
+          JSON.stringify({
+            version: '5.0.0',
+            vaults: {
+              share1: {
+                name: 'Default vault',
+                items: [
+                  {
+                    itemId: 'i1',
+                    shareId: 'share1',
+                    folderId: 'f1',
+                    state: 1,
+                    pinned: true,
+                    createTime: 1700000000,
+                    modifyTime: 1700000100,
+                    files: ['scan.pdf'],
+                    data: {
+                      type: 'login',
+                      metadata: { name: 'Bank', note: 'bank note' },
+                      content: {
+                        itemUsername: 'proton-user',
+                        itemEmail: 'proton@example.com',
+                        password: 'PROTON-PASSWORD',
+                        urls: ['https://bank.example.com'],
+                        totpUri: 'otpauth://totp/bank?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+                        passkeys: [],
+                        autofillUrls: [
+                          { url: 'https://bank.example.com', mode: 1 },
+                          { url: 'https://never.example.com', mode: 2 },
+                        ],
+                      },
+                      extraFields: [
+                        {
+                          fieldName: 'Membership number',
+                          type: 'hidden',
+                          data: { content: 'PROTON-HIDDEN-1' },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    itemId: 'i2',
+                    shareId: 'share1',
+                    folderId: null,
+                    state: 2,
+                    pinned: false,
+                    modifyTime: 1700000200,
+                    files: [],
+                    data: {
+                      type: 'note',
+                      metadata: { name: 'Trashed note', note: 'proton note body' },
+                      content: {},
+                      extraFields: [],
+                    },
+                  },
+                  {
+                    itemId: 'i3',
+                    state: 1,
+                    modifyTime: 1700000300,
+                    files: [],
+                    data: {
+                      type: 'creditCard',
+                      metadata: { name: 'My card', note: '' },
+                      content: {
+                        cardholderName: 'Wendy Appleseed',
+                        number: '4111111111111111',
+                        verificationNumber: '123',
+                        expirationDate: '2030-12',
+                        pin: '4321',
+                      },
+                      extraFields: [],
+                    },
+                  },
+                  {
+                    itemId: 'i4',
+                    state: 1,
+                    modifyTime: 1700000400,
+                    files: [],
+                    data: {
+                      type: 'custom',
+                      metadata: { name: 'Badge', note: '' },
+                      content: {
+                        sections: [
+                          {
+                            sectionName: 'Work',
+                            sectionFields: [
+                              {
+                                fieldName: 'Badge ID',
+                                type: 'text',
+                                data: { content: 'PROTON-BADGE' },
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                      extraFields: [],
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        ),
+        'Proton Pass/files/scan.pdf': pdf,
+      }),
+    );
+    expect(plan.entries).toHaveLength(4);
+    const [login, note, card, custom] = plan.entries;
+    expect(login!.item).toMatchObject({ kind: 'login', title: 'Bank', favorite: true });
+    expect(login!.item.notes).toBe('bank note');
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ id: 'username', value: 'proton-user' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ id: 'password', type: 'secret', value: 'PROTON-PASSWORD' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ id: 'website', value: 'https://bank.example.com' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({
+        label: 'Membership number',
+        type: 'secret',
+        value: 'PROTON-HIDDEN-1',
+      }),
+    );
+    const rules = login!.item.fields.find((f) => f.id === 'autofill-rules');
+    expect(rules?.value).toContain('never.example.com');
+    expect(login!.item.totp?.secret).toBe('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    expect(login!.attachments).toHaveLength(1);
+    expect(new TextDecoder().decode(login!.attachments[0]!.bytes)).toBe('PROTON-PDF-BYTES');
+    expect(note!.item.kind).toBe('note');
+    expect(note!.item.trashedAt).toBe('2023-11-14T22:16:40.000Z');
+    expect(card!.item.fields).toContainEqual(
+      expect.objectContaining({ label: 'Card number', type: 'secret', value: '4111111111111111' }),
+    );
+    expect(custom!.item.fields).toContainEqual(
+      expect.objectContaining({ label: 'Work: Badge ID', value: 'PROTON-BADGE' }),
+    );
+    expect(plan.warnings.join('\n')).toContain('Folder organization is not imported');
+    disposeImport(plan);
+  });
+  it('rejects PGP-only exports and ZIPs without data.json', async () => {
+    const pgpOnly = zipSync({
+      'Proton Pass/data.pgp': strToU8('PROTON-PASSWORD encrypted blob'),
+    });
+    const error = await prepareImport('proton-zip', pgpOnly).catch((e: unknown) => e);
+    expect((error as Error).message).toContain('PGP-encrypted');
+    expect((error as Error).message).not.toContain('PROTON-PASSWORD');
+    await expect(
+      prepareImport('proton-zip', zipSync({ 'other.txt': strToU8('x') })),
+    ).rejects.toThrow('no data.json');
+  });
+});

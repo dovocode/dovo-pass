@@ -33,6 +33,7 @@ export const importFormats = [
   '1password-csv',
   '1password-1pux',
   'proton-csv',
+  'proton-zip',
   'browser-csv',
 ] as const;
 export type ImportFormat = (typeof importFormats)[number];
@@ -41,6 +42,7 @@ export const importFormatLabels: Record<ImportFormat, string> = {
   '1password-csv': '1Password CSV',
   '1password-1pux': '1Password 1PUX',
   'proton-csv': 'Proton Pass CSV',
+  'proton-zip': 'Proton Pass ZIP (JSON)',
   'browser-csv': 'Browser CSV',
 };
 export interface ImportEntry {
@@ -242,7 +244,7 @@ const normalizeHeader = (value: string) =>
     .replace(/[\s_-]/g, '');
 function csv(
   value: string,
-  format: Exclude<ImportFormat, 'dovo-backup' | '1password-1pux'>,
+  format: Exclude<ImportFormat, 'dovo-backup' | '1password-1pux' | 'proton-zip'>,
 ): ImportPlan {
   const plan: ImportPlan = {
     format,
@@ -686,15 +688,364 @@ function onePux(bytes: Uint8Array): ImportPlan {
     );
   return plan;
 }
+function protonZip(bytes: Uint8Array): ImportPlan {
+  const plan: ImportPlan = {
+    format: 'proton-zip',
+    entries: [],
+    warnings: [
+      'Proton ZIP imports are parsed locally. Document attachments up to 5 MiB each are imported; larger files are skipped. Folder organization is not imported. Keep your original export until migration is verified.',
+    ],
+  };
+  let files: Record<string, Uint8Array>,
+    fileCount = 0,
+    skippedFiles = 0,
+    hasPgp = false,
+    dataName = '';
+  try {
+    files = unzipSync(bytes, {
+      filter(file) {
+        if (file.name.endsWith('data.pgp')) {
+          hasPgp = true;
+          return false;
+        }
+        if (file.name.endsWith('data.json')) {
+          if (file.originalSize > MAX_IMPORT_BYTES)
+            throw new Error('Proton export data is too large.');
+          dataName = file.name;
+          return true;
+        }
+        if (file.name.includes('/files/') || file.name.startsWith('files/')) {
+          if (file.originalSize > 5 * 1024 * 1024) {
+            skippedFiles++;
+            return false;
+          }
+          if (++fileCount > 1000)
+            throw new Error('The Proton export contains too many attachments.');
+          return true;
+        }
+        return false;
+      },
+    });
+  } catch {
+    throw new Error('This is not a valid Proton Pass ZIP archive. No items were imported.');
+  }
+  if (!files[dataName]) {
+    if (hasPgp)
+      throw new Error(
+        'This Proton export is PGP-encrypted (data.pgp). Export an unencrypted ZIP from Proton Pass instead.',
+      );
+    throw new Error('This Proton ZIP has no data.json. No items were imported.');
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(decodeImportFile(files[dataName]!));
+  } catch {
+    throw new Error('The Proton data.json is not valid JSON. No items were imported.');
+  }
+  const vaultsRaw = puxRecord(json).vaults,
+    vaultList = Array.isArray(vaultsRaw) ? vaultsRaw : Object.values(puxRecord(vaultsRaw));
+  if (!vaultList.length)
+    throw new Error('The Proton export has no vaults. No items were imported.');
+  let custom = false,
+    folders = 0,
+    aliasSeen = false;
+  const epochIso = (value: unknown): string => {
+    if (typeof value === 'number' && value > 0) {
+      const date = new Date(value * 1000);
+      if (!Number.isNaN(date.getTime())) return date.toISOString();
+    }
+    return new Date().toISOString();
+  };
+  for (const vault of vaultList) {
+    for (const rawItem of puxArray(puxRecord(vault).items)) {
+      if (plan.entries.length >= MAX_IMPORT_ITEMS)
+        throw new Error('Import at most 10,000 items at a time.');
+      const raw = puxRecord(rawItem),
+        data = puxRecord(raw.data),
+        metadata = puxRecord(data.metadata),
+        content = puxRecord(data.content),
+        fields: Item['fields'] = [],
+        usedIds = new Set<string>(),
+        seenText = new Set<string>();
+      let totp: Item['totp'];
+      const addField = (id: string, label: string, value: string, type: PuxFieldType): void => {
+        if (!value) return;
+        const textKey = `${label}\0${value}`;
+        if (seenText.has(textKey)) return;
+        seenText.add(textKey);
+        let candidate = id || 'field',
+          suffix = 2;
+        while (usedIds.has(candidate)) candidate = `${id || 'field'}-${suffix++}`;
+        usedIds.add(candidate);
+        fields.push({ id: candidate, label: label.slice(0, 100), type, value });
+      };
+      const addExtraField = (rawField: unknown, prefix = ''): void => {
+        const field = puxRecord(rawField),
+          fieldData = puxRecord(field.data),
+          name = puxString(field.fieldName) || 'Field',
+          label = prefix ? `${prefix}: ${name}` : name,
+          kind = puxString(field.type);
+        if (kind === 'totp') {
+          const uri = puxString(fieldData.totpUri) || puxString(fieldData.totp);
+          if (!totp && uri) {
+            try {
+              totp = parseTotpSetup(uri);
+              return;
+            } catch {
+              custom = true;
+            }
+          }
+          addField('field', label, uri, 'secret');
+          return;
+        }
+        if (kind === 'timestamp') {
+          const timestamp = fieldData.timestamp;
+          const seconds =
+            typeof timestamp === 'number'
+              ? timestamp
+              : typeof timestamp === 'object' && timestamp !== null
+                ? Number(puxRecord(timestamp).seconds)
+                : Number.NaN;
+          if (Number.isFinite(seconds) && seconds > 0)
+            addField('field', label, new Date(seconds * 1000).toISOString().slice(0, 10), 'date');
+          return;
+        }
+        const value =
+          puxString(fieldData.content) || puxString(fieldData.text) || puxString(field.content);
+        if (value) addField('field', label, value, kind === 'hidden' ? 'secret' : 'text');
+      };
+      const addSections = (sections: unknown[]): void => {
+        for (const rawSection of sections) {
+          const section = puxRecord(rawSection),
+            prefix = puxString(section.sectionName);
+          for (const field of puxArray(section.sectionFields ?? section.fields))
+            addExtraField(field, prefix);
+        }
+      };
+      const addStringFields = (
+        source: Record<string, unknown>,
+        spec: [string, string, PuxFieldType][],
+      ): void => {
+        for (const [key, label, type] of spec) {
+          const value = source[key];
+          if (typeof value === 'string' && value) addField(key, label, value, type);
+          else if (typeof value === 'number' && value) addField(key, label, String(value), type);
+        }
+      };
+      const type = puxString(data.type);
+      let kind: Item['kind'] = 'document';
+      if (type === 'login') {
+        kind = 'login';
+        const username = puxString(content.itemUsername),
+          email = puxString(content.itemEmail);
+        if (username) addField('username', 'Username', username, 'text');
+        if (email && email !== username)
+          addField('email', 'Email', email, username ? 'email' : 'text');
+        if (!username && !email) {
+          // Preserve an empty login shape like CSV imports do.
+        }
+        addField('password', 'Password', puxString(content.password), 'secret');
+        const urls = puxArray(content.urls).filter(
+          (url): url is string => typeof url === 'string' && Boolean(url),
+        );
+        urls.forEach((url, index) =>
+          addField(
+            index === 0 ? 'website' : `website-${index + 1}`,
+            index === 0 ? 'Website' : `Website ${index + 1}`,
+            url,
+            'url',
+          ),
+        );
+        const rules = puxArray(content.autofillUrls)
+          .map((entry) => puxString(puxRecord(entry).url))
+          .filter(Boolean);
+        if (rules.length && JSON.stringify(rules) !== JSON.stringify(urls)) {
+          addField(
+            'autofill-rules',
+            'Proton autofill URL rules (not applied)',
+            JSON.stringify(content.autofillUrls),
+            'secret',
+          );
+          custom = true;
+        }
+        const totpUri = puxString(content.totpUri);
+        if (totpUri) {
+          try {
+            totp = parseTotpSetup(totpUri);
+          } catch {
+            addField('totp-setup', 'TOTP setup', totpUri, 'secret');
+            custom = true;
+          }
+        }
+        if (puxArray(content.passkeys).length) {
+          const passkeyText = JSON.stringify(content.passkeys);
+          if (passkeyText.length <= 90_000)
+            addField('proton-passkeys', 'Proton passkey data', passkeyText, 'secret');
+          custom = true;
+        }
+      } else if (type === 'note') {
+        kind = 'note';
+      } else if (type === 'creditCard') {
+        addStringFields(content, [
+          ['cardholderName', 'Cardholder name', 'text'],
+          ['number', 'Card number', 'secret'],
+          ['verificationNumber', 'Verification number', 'secret'],
+          ['expirationDate', 'Expiration', 'text'],
+          ['pin', 'PIN', 'secret'],
+        ]);
+        const cardType = content.cardType;
+        if (cardType && cardType !== 0 && cardType !== '0')
+          addField('card-type', 'Card type', String(cardType), 'text');
+      } else if (type === 'identity') {
+        addStringFields(content, [
+          ['fullName', 'Full name', 'text'],
+          ['firstName', 'First name', 'text'],
+          ['middleName', 'Middle name', 'text'],
+          ['lastName', 'Last name', 'text'],
+          ['email', 'Email', 'email'],
+          ['phoneNumber', 'Phone', 'text'],
+          ['secondPhoneNumber', 'Second phone', 'text'],
+          ['birthdate', 'Birthdate', 'date'],
+          ['gender', 'Gender', 'text'],
+          ['organization', 'Organization', 'text'],
+          ['streetAddress', 'Street address', 'multiline'],
+          ['zipOrPostalCode', 'ZIP / postal code', 'text'],
+          ['city', 'City', 'text'],
+          ['stateOrProvince', 'State / province', 'text'],
+          ['countryOrRegion', 'Country / region', 'text'],
+          ['floor', 'Floor', 'text'],
+          ['county', 'County', 'text'],
+          ['socialSecurityNumber', 'Social security number', 'secret'],
+          ['passportNumber', 'Passport number', 'secret'],
+          ['licenseNumber', 'License number', 'secret'],
+          ['website', 'Website', 'url'],
+          ['personalWebsite', 'Personal website', 'url'],
+          ['workEmail', 'Work email', 'email'],
+          ['workPhoneNumber', 'Work phone', 'text'],
+          ['company', 'Company', 'text'],
+          ['jobTitle', 'Job title', 'text'],
+          ['xHandle', 'X handle', 'text'],
+          ['linkedin', 'LinkedIn', 'text'],
+          ['reddit', 'Reddit', 'text'],
+          ['facebook', 'Facebook', 'text'],
+          ['yahoo', 'Yahoo', 'text'],
+          ['instagram', 'Instagram', 'text'],
+        ]);
+        for (const key of [
+          'extraPersonalDetails',
+          'extraAddressDetails',
+          'extraContactDetails',
+          'extraWorkDetails',
+        ])
+          for (const field of puxArray(content[key])) addExtraField(field);
+        addSections(puxArray(content.extraSections));
+        kind =
+          puxString(content.passportNumber) || puxString(content.licenseNumber)
+            ? 'passport'
+            : 'document';
+      } else if (type === 'custom') {
+        addSections(puxArray(content.sections));
+      } else if (type === 'sshKey') {
+        addField('public-key', 'Public key', puxString(content.publicKey), 'multiline');
+        addField('private-key', 'Private key', puxString(content.privateKey), 'secret');
+        addSections(puxArray(content.sections));
+      } else if (type === 'wifi') {
+        addField('ssid', 'SSID', puxString(content.ssid), 'text');
+        addField('password', 'Password', puxString(content.password), 'secret');
+        const security = content.security;
+        if (security && security !== 0 && security !== '0')
+          addField('security', 'Security', String(security), 'text');
+        addSections(puxArray(content.sections));
+      } else if (type === 'alias') {
+        aliasSeen = true;
+        addField('alias-email', 'Alias email', puxString(raw.aliasEmail), 'email');
+      } else if (type) {
+        const text = JSON.stringify(content);
+        if (text && text !== '{}') addField('proton-data', 'Proton item data', text, 'secret');
+        custom = true;
+      }
+      for (const field of puxArray(data.extraFields)) addExtraField(field);
+      if (raw.folderId != null) folders++;
+      const updatedAt = epochIso(raw.modifyTime),
+        attachments: ImportEntry['attachments'] = [],
+        metas: Item['attachments'] = [];
+      for (const rawFile of puxArray(raw.files)) {
+        const record = puxRecord(rawFile),
+          wanted =
+            typeof rawFile === 'string'
+              ? rawFile
+              : puxString(record.name) ||
+                puxString(record.fileName) ||
+                puxString(record.fileID) ||
+                puxString(record.id);
+        const candidates = Object.keys(files).filter(
+          (name) => name.includes('/files/') || name.startsWith('files/'),
+        );
+        const entryName =
+          candidates.find((name) => name.split('/').pop() === wanted) ??
+          candidates.find((name) => wanted && name.endsWith(wanted)) ??
+          candidates.find((name) => wanted && name.includes(wanted));
+        if (!entryName) {
+          if (wanted) skippedFiles++;
+          continue;
+        }
+        const fileBytes = files[entryName]!,
+          basename = entryName.split('/').pop() ?? 'attachment',
+          id = uuid();
+        metas.push({ id, name: basename, mime: puxMime(basename), size: fileBytes.length });
+        attachments.push({ id, bytes: new Uint8Array(fileBytes) });
+      }
+      const parsed = itemSchema.safeParse({
+        id: uuid(),
+        kind,
+        title: puxString(metadata.name) || 'Imported item',
+        fields,
+        notes: puxString(metadata.note),
+        attachments: metas,
+        favorite: raw.pinned === true,
+        ...(raw.state === 2 ? { trashedAt: updatedAt } : {}),
+        updatedAt,
+        ...(totp ? { totp } : {}),
+      });
+      if (!parsed.success)
+        throw new Error(
+          `Proton item ${plan.entries.length + 1} exceeds supported limits. No items were imported.`,
+        );
+      plan.entries.push({ item: parsed.data, attachments });
+    }
+  }
+  if (!plan.entries.length)
+    throw new Error('The Proton export contains no items. No items were imported.');
+  if (skippedFiles)
+    plan.warnings.push(`${skippedFiles} Proton attachment(s) were skipped or missing.`);
+  if (folders)
+    plan.warnings.push(
+      'Proton folder organization is not imported; items land in the selected vault.',
+    );
+  if (aliasSeen)
+    plan.warnings.push(
+      'Proton alias addresses are preserved as text only; forwarding stays with Proton Mail.',
+    );
+  if (custom)
+    plan.warnings.push(
+      'Unsupported Proton fields were preserved as secret text fields; their original behavior is not applied.',
+    );
+  return plan;
+}
 export async function prepareImport(
   format: ImportFormat,
   value: string | Uint8Array,
   credentials?: { password: string; secretKey: string },
 ): Promise<ImportPlan> {
-  if (format === '1password-1pux') {
-    if (!(value instanceof Uint8Array)) throw new Error('Select the 1PUX ZIP file to import.');
+  if (format === '1password-1pux' || format === 'proton-zip') {
+    if (!(value instanceof Uint8Array))
+      throw new Error(
+        format === '1password-1pux'
+          ? 'Select the 1PUX ZIP file to import.'
+          : 'Select the Proton Pass ZIP file to import.',
+      );
     if (value.length > MAX_IMPORT_BYTES) throw new Error('Import files must be at most 64 MiB.');
-    return onePux(value);
+    return format === '1password-1pux' ? onePux(value) : protonZip(value);
   }
   if (typeof value !== 'string') throw new Error('This import format expects a text file.');
   validateImportSize(value);

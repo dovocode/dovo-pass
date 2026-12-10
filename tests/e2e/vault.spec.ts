@@ -753,6 +753,65 @@ test('imports a 1PUX export through local review', async ({ page }) => {
   await expect(page.getByText('PUX-E2E-PASSWORD', { exact: true })).toBeVisible();
 });
 
+test('imports an unencrypted Proton Pass ZIP export through local review', async ({ page }) => {
+  await page.goto('/');
+  await create(page);
+  const zip = zipSync({
+    'Proton Pass/data.json': strToU8(
+      JSON.stringify({
+        version: '5.0.0',
+        vaults: {
+          share1: {
+            name: 'Default vault',
+            items: [
+              {
+                itemId: 'i1',
+                shareId: 'share1',
+                folderId: null,
+                state: 1,
+                pinned: false,
+                modifyTime: 1700000100,
+                files: [],
+                data: {
+                  type: 'login',
+                  metadata: { name: 'PROTON-E2E-ITEM', note: '' },
+                  content: {
+                    itemUsername: 'proton-e2e-user',
+                    itemEmail: '',
+                    password: 'PROTON-E2E-PASSWORD',
+                    urls: ['https://example.com'],
+                    totpUri: '',
+                    passkeys: [],
+                    autofillUrls: [],
+                  },
+                  extraFields: [],
+                },
+              },
+            ],
+          },
+        },
+      }),
+    ),
+  });
+  await page.getByRole('button', { name: 'Account & security', exact: true }).click();
+  await page.getByRole('button', { name: 'Import or restore', exact: true }).click();
+  await page.getByLabel('Source format', { exact: true }).selectOption('proton-zip');
+  await page.getByLabel('Import file', { exact: true }).setInputFiles({
+    name: 'Proton Pass_export.zip',
+    mimeType: 'application/zip',
+    buffer: Buffer.from(zip),
+  });
+  await page.getByRole('button', { name: 'Review import', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('1 items ready');
+  await page.getByRole('button', { name: 'Import items', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('1 items saved');
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.getByRole('button', { name: /PROTON-E2E-ITEM/ }).click();
+  await expect(page.getByRole('heading', { name: 'PROTON-E2E-ITEM', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Reveal Password', exact: true }).click();
+  await expect(page.getByText('PROTON-E2E-PASSWORD', { exact: true })).toBeVisible();
+});
+
 test('retries an interrupted migration review without duplicate items', async ({ page }) => {
   await page.goto('/');
   await create(page);

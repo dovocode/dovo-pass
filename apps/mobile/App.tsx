@@ -2927,7 +2927,7 @@ function ImportVault({
       try {
         next = await prepareImport(
           format,
-          format === '1password-1pux' ? bytes : decodeImportFile(bytes),
+          format === '1password-1pux' || format === 'proton-zip' ? bytes : decodeImportFile(bytes),
           { password, secretKey },
         );
       } finally {
@@ -3030,9 +3030,9 @@ function ImportVault({
                 editable={!busy}
               />
             </>
-          ) : format === '1password-1pux' ? (
+          ) : format === '1password-1pux' || format === 'proton-zip' ? (
             <Text style={s.muted}>
-              1PUX exports contain plaintext secrets, including document files. Keep the source only
+              ZIP exports contain plaintext secrets, including document files. Keep the source only
               as long as needed to verify migration.
             </Text>
           ) : (
