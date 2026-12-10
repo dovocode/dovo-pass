@@ -43,6 +43,14 @@ CREATE TABLE IF NOT EXISTS blobs (
   id uuid PRIMARY KEY, item_id uuid NOT NULL REFERENCES records(id) ON DELETE CASCADE,
   value jsonb NOT NULL
 );
+CREATE TABLE IF NOT EXISTS devices (
+  id uuid PRIMARY KEY, account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  public_key text NOT NULL, metadata jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz,
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS devices_by_account ON devices(account_id,created_at DESC);
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS device_id uuid;
 CREATE TABLE IF NOT EXISTS mfa_totp (
   account_id uuid PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
   secret_cipher text, pending_cipher text,

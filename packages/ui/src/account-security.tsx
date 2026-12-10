@@ -3,6 +3,7 @@ import {
   generateRecoveryKey,
   generateSecretKey,
   type CredentialChange,
+  type DeviceView,
   type MfaStatus,
   type SessionView,
   type VaultClient,
@@ -617,6 +618,93 @@ export function MfaSettings({ client, onClose }: { client: VaultClient; onClose:
             </button>
           </div>
         )}
+      </div>
+    </Modal>
+  );
+}
+
+export function DeviceSettings({ client, onClose }: { client: VaultClient; onClose: () => void }) {
+  const [devices, setDevices] = useState<DeviceView[]>(),
+    [error, setError] = useState(''),
+    [notice, setNotice] = useState(''),
+    [busy, setBusy] = useState(false);
+  const lifecycle = useRef(0);
+  async function load(generation: number) {
+    const loaded = await client.devices();
+    if (generation === lifecycle.current && client.unlocked) setDevices(loaded);
+  }
+  useEffect(() => {
+    const generation = lifecycle.current;
+    void load(generation).catch((e: unknown) => {
+      if (generation === lifecycle.current) setError(message(e));
+    });
+    return () => {
+      lifecycle.current++;
+    };
+  }, [client]);
+  async function revoke(device: DeviceView) {
+    if (
+      !window.confirm(
+        `Revoke “${device.label}”? Its device-unlock sign-ins and sessions will stop working online. Password sign-in still works.`,
+      )
+    )
+      return;
+    const generation = lifecycle.current;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await client.revokeDevice(device.id);
+      if (generation !== lifecycle.current) return;
+      setNotice('Device revoked.');
+      await load(generation);
+    } catch (e) {
+      if (generation === lifecycle.current) setError(message(e));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  return (
+    <Modal title="Manage devices" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          Devices registered for protected unlock. Revoking a device ends its sessions and blocks
+          its unlock sign-ins the next time it is online; it cannot erase copies already on that
+          device, so change your password too if it was lost.
+        </p>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {notice && <p role="status">{notice}</p>}
+        {!devices && !error && <p role="status">Loading…</p>}
+        {devices && devices.length === 0 && (
+          <p role="status">
+            No registered devices. Enable device unlock on a device to register it.
+          </p>
+        )}
+        {devices?.map((device) => (
+          <div className="health-result" key={device.id}>
+            <strong>
+              {device.label}
+              {device.id === client.currentDeviceId ? ' · This device' : ''}
+            </strong>
+            <small>
+              Registered {new Date(device.createdAt).toLocaleString()}
+              {device.revokedAt ? ` · revoked ${new Date(device.revokedAt).toLocaleString()}` : ''}
+            </small>
+            {!device.revokedAt && (
+              <button
+                className="button secondary small"
+                disabled={busy}
+                onClick={() => void revoke(device)}
+              >
+                Revoke device
+              </button>
+            )}
+          </div>
+        ))}
       </div>
     </Modal>
   );

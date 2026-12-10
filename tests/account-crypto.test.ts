@@ -10,6 +10,12 @@ import {
   validateAccountProfile,
   encryptSessionMetadata,
   decryptSessionMetadata,
+  generateDeviceKey,
+  validateDeviceKey,
+  encryptDeviceMetadata,
+  decryptDeviceMetadata,
+  signDetachedValue,
+  verifyValue,
   uuid,
   wipe,
 } from '../packages/core/src/index';
@@ -137,6 +143,35 @@ describe('account credentials and session metadata', () => {
       wipe(value.boxPrivate);
       wipe(value.signPrivate);
     }
+    wipe(account.identity.boxPrivate);
+    wipe(account.identity.signPrivate);
+  });
+  it('registers device keys with encrypted labels and verifiable signatures', () => {
+    const account = createAccount('devices@example.test', password, generateSecretKey());
+    const device = generateDeviceKey();
+    expect(validateDeviceKey(device.publicKey, device.signPrivate)).toBe(true);
+    expect(validateDeviceKey(generateDeviceKey().publicKey, device.signPrivate)).toBe(false);
+    const registration = encryptDeviceMetadata(
+      device.id,
+      device.publicKey,
+      'PRIVATE-DEVICE-LABEL',
+      account.identity,
+    );
+    expect(JSON.stringify(registration)).not.toContain('PRIVATE-DEVICE-LABEL');
+    expect(decryptDeviceMetadata(registration, account.identity)).toBe('PRIVATE-DEVICE-LABEL');
+    expect(() =>
+      decryptDeviceMetadata(
+        { ...registration, publicKey: generateDeviceKey().publicKey },
+        account.identity,
+      ),
+    ).toThrow('signature');
+    const challenge = { id: uuid(), accountId: account.identity.public.id };
+    const signature = signDetachedValue('device-authentication', challenge, device.signPrivate);
+    expect(verifyValue('device-authentication', challenge, signature, device.publicKey)).toBe(true);
+    expect(
+      verifyValue('device-authentication', challenge, signature, generateDeviceKey().publicKey),
+    ).toBe(false);
+    wipe(device.signPrivate);
     wipe(account.identity.boxPrivate);
     wipe(account.identity.signPrivate);
   });

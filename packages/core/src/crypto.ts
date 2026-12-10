@@ -14,6 +14,7 @@ import {
   type Agent,
   type EncryptedAgent,
   type SessionMetadata,
+  type DeviceRegistration,
 } from './schemas';
 
 export const ready = sodium.ready;
@@ -567,6 +568,72 @@ export function decryptSessionMetadata(metadata: SessionMetadata, identity: Iden
   )
     throw new Error('Session label signature is invalid.');
   const bytes = unseal(metadata.sealed, identity.boxPrivate);
+  try {
+    return z
+      .object({ name: z.string().trim().min(1).max(100) })
+      .strict()
+      .parse(JSON.parse(sodium.to_string(bytes))).name;
+  } finally {
+    wipe(bytes);
+  }
+}
+export interface DeviceKey {
+  id: string;
+  publicKey: string;
+  signPrivate: Uint8Array;
+}
+export function generateDeviceKey(id: string = uuid()): DeviceKey {
+  const pair = sodium.crypto_sign_keypair();
+  return { id, publicKey: encode(pair.publicKey), signPrivate: pair.privateKey };
+}
+export function validateDeviceKey(publicKey: string, signPrivate: Uint8Array): boolean {
+  try {
+    const pair = sodium.crypto_sign_seed_keypair(signPrivate.slice(0, 32));
+    const valid = encode(pair.publicKey) === publicKey;
+    wipe(pair.privateKey);
+    return valid;
+  } catch {
+    return false;
+  }
+}
+export const signDetachedValue = (
+  purpose: string,
+  value: unknown,
+  signPrivate: Uint8Array,
+): string => encode(sodium.crypto_sign_detached(`${purpose}\0${canonical(value)}`, signPrivate));
+export function encryptDeviceMetadata(
+  id: string,
+  publicKey: string,
+  label: string,
+  identity: Identity,
+): { id: string; accountId: string; publicKey: string; sealed: string; signature: string } {
+  z.uuid().parse(id);
+  const text = label.trim();
+  if (!text || text.length > 100) throw new Error('Use a device name of 1–100 characters.');
+  const value = {
+    id,
+    accountId: identity.public.id,
+    publicKey,
+    sealed: seal(sodium.from_string(canonical({ name: text })), decode(identity.public.boxKey)),
+  };
+  return { ...value, signature: signValue('device-metadata', value, identity) };
+}
+export function decryptDeviceMetadata(
+  registration: DeviceRegistration,
+  identity: Identity,
+): string {
+  const value = {
+    id: registration.id,
+    accountId: registration.accountId,
+    publicKey: registration.publicKey,
+    sealed: registration.sealed,
+  };
+  if (
+    registration.accountId !== identity.public.id ||
+    !verifyValue('device-metadata', value, registration.signature, identity.public.signKey)
+  )
+    throw new Error('Device registration signature is invalid.');
+  const bytes = unseal(registration.sealed, identity.boxPrivate);
   try {
     return z
       .object({ name: z.string().trim().min(1).max(100) })

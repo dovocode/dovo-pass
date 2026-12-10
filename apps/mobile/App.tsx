@@ -62,6 +62,7 @@ import {
   type CredentialChange,
   type SessionView,
   type MfaStatus,
+  type DeviceView,
 } from '@dovo/core';
 import { z } from 'zod';
 import { Autofill, type AutofillStatus } from './src/autofill';
@@ -251,6 +252,7 @@ function VaultApp() {
       | 'credentials'
       | 'sessions'
       | 'mfa'
+      | 'devices'
       | null
     >(null),
     [newVault, setNewVault] = useState('');
@@ -996,6 +998,9 @@ function VaultApp() {
       )}
       {sheet === 'sessions' && <SessionSettings client={client} onClose={() => setSheet(null)} />}
       {sheet === 'mfa' && <MobileMfaSettings client={client} onClose={() => setSheet(null)} />}
+      {sheet === 'devices' && (
+        <MobileDeviceSettings client={client} onClose={() => setSheet(null)} />
+      )}
       {sheet === 'settings' && (
         <Sheet title="Account & security" onClose={() => setSheet(null)}>
           <Text style={s.cardTitle}>{client.profile.email}</Text>
@@ -1016,6 +1021,9 @@ function VaultApp() {
                     throw new Error(
                       'Enroll secure device biometrics before enabling device unlock.',
                     );
+                  await client.enrolCurrentDevice(
+                    Platform.OS === 'ios' ? 'iOS app device' : 'Android app device',
+                  );
                   await SecureStore.setItemAsync(
                     'dovo-pass-device',
                     JSON.stringify({ api: client.apiUrl, identity: client.exportDeviceIdentity() }),
@@ -1063,6 +1071,9 @@ function VaultApp() {
           </Button>
           <Button secondary onPress={() => setSheet('mfa')}>
             Two-factor authentication
+          </Button>
+          <Button secondary onPress={() => setSheet('devices')}>
+            Manage devices
           </Button>
           <Text style={s.label}>SYSTEM PASSWORDS &amp; PASSKEYS</Text>
           <Text style={s.muted}>
@@ -1256,6 +1267,96 @@ function VaultApp() {
         </View>
       )}
     </SafeAreaView>
+  );
+}
+function MobileDeviceSettings({ client, onClose }: { client: VaultClient; onClose: () => void }) {
+  const [devices, setDevices] = useState<DeviceView[]>(),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(''),
+    [notice, setNotice] = useState('');
+  const lifecycle = useRef(0);
+  async function load(generation: number) {
+    const loaded = await client.devices();
+    if (generation === lifecycle.current && client.unlocked) setDevices(loaded);
+  }
+  useEffect(() => {
+    const generation = lifecycle.current;
+    void load(generation).catch((e: unknown) => {
+      if (generation === lifecycle.current) setError(message(e));
+    });
+    return () => {
+      lifecycle.current++;
+    };
+  }, [client]);
+  async function revoke(device: DeviceView) {
+    const generation = lifecycle.current;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await client.revokeDevice(device.id);
+      if (generation !== lifecycle.current) return;
+      setNotice('Device revoked.');
+      await load(generation);
+    } catch (e) {
+      if (generation === lifecycle.current) setError(message(e));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  return (
+    <Sheet title="Manage devices" onClose={onClose} canClose={!busy}>
+      <Text style={s.muted}>
+        Devices registered for protected unlock. Revoking a device ends its sessions and blocks its
+        unlock sign-ins the next time it is online; it cannot erase copies already on that device.
+      </Text>
+      {!!error && (
+        <Text accessibilityRole="alert" style={s.error}>
+          {error}
+        </Text>
+      )}
+      {!!notice && <Text style={s.muted}>{notice}</Text>}
+      {!devices && !error && <Text style={s.muted}>Loading…</Text>}
+      {!!devices && devices.length === 0 && (
+        <Text style={s.muted}>
+          No registered devices. Enable device unlock on a device to register it.
+        </Text>
+      )}
+      {devices?.map((device) => (
+        <View key={device.id} style={s.card}>
+          <Text style={s.cardTitle}>
+            {device.label}
+            {device.id === client.currentDeviceId ? ' · This device' : ''}
+          </Text>
+          <Text style={s.muted}>
+            Registered {new Date(device.createdAt).toLocaleString()}
+            {device.revokedAt ? ` · revoked ${new Date(device.revokedAt).toLocaleString()}` : ''}
+          </Text>
+          {!device.revokedAt && (
+            <Button
+              secondary
+              disabled={busy}
+              onPress={() =>
+                Alert.alert(
+                  'Revoke this device?',
+                  `“${device.label}” will lose device-unlock sign-in online. Password sign-in still works.`,
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Revoke',
+                      style: 'destructive',
+                      onPress: () => void revoke(device),
+                    },
+                  ],
+                )
+              }
+            >
+              Revoke device
+            </Button>
+          )}
+        </View>
+      ))}
+    </Sheet>
   );
 }
 function MobileMfaSettings({ client, onClose }: { client: VaultClient; onClose: () => void }) {

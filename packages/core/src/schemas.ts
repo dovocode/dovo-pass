@@ -47,6 +47,7 @@ export const challengeSchema = z
     expiresAt: z.iso.datetime(),
     purpose: z.enum(['auth', 'mfa']).optional(),
     secretHash: z.string().max(200).optional(),
+    deviceId: id.optional(),
   })
   .strict();
 export const mfaStatusSchema = z
@@ -88,6 +89,26 @@ export const sessionMetadataSchema = z
   })
   .strict();
 export type SessionMetadata = z.infer<typeof sessionMetadataSchema>;
+export const deviceRegistrationSchema = z
+  .object({
+    id,
+    accountId: id,
+    publicKey,
+    sealed: b64.max(4000),
+    signature,
+  })
+  .strict();
+export type DeviceRegistration = z.infer<typeof deviceRegistrationSchema>;
+export const deviceViewSchema = deviceRegistrationSchema
+  .extend({
+    createdAt: z.iso.datetime(),
+    revokedAt: z.iso.datetime().nullable(),
+  })
+  .strict();
+export const deviceListSchema = z.object({ devices: z.array(deviceViewSchema).max(100) }).strict();
+export const deviceStatusSchema = z
+  .object({ registered: z.boolean(), revoked: z.boolean() })
+  .strict();
 export const sessionSchema = z
   .object({
     id,

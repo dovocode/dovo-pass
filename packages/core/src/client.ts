@@ -35,6 +35,8 @@ import {
   authChallengeResponseSchema,
   shareLinkListSchema,
   shareLinkFetchSchema,
+  deviceListSchema,
+  deviceStatusSchema,
   type ShareLinkView,
   type MfaStatus,
   type CredentialChange,
@@ -55,6 +57,7 @@ import {
   unlockAccountWithRecoveryKey,
   restoreIdentity,
   encode,
+  decode,
   signValue,
   fingerprint,
   random,
@@ -72,6 +75,12 @@ import {
   generateAgentKeys,
   sealGrant,
   sealShareLink,
+  generateDeviceKey,
+  validateDeviceKey,
+  signDetachedValue,
+  encryptDeviceMetadata,
+  decryptDeviceMetadata,
+  type DeviceKey,
   encryptAgent,
   decryptAgent,
   canonical,
@@ -111,6 +120,12 @@ export interface AttachmentInput {
   id: string;
   bytes: Uint8Array;
 }
+export interface DeviceView {
+  id: string;
+  label: string;
+  createdAt: string;
+  revokedAt: string | null;
+}
 export interface ItemHistoryEntry {
   revision: number;
   supersededAt: string;
@@ -141,6 +156,7 @@ export function serverUrl(value: string, allowInsecure = false): string {
 export class VaultClient {
   readonly apiUrl: string;
   private identity: Identity | null = null;
+  private deviceKey: DeviceKey | null = null;
   private token: string | null = null;
   private sessionId: string | null = null;
   private bundle: Bundle | null = null;
@@ -170,6 +186,9 @@ export class VaultClient {
   }
   get unlocked(): boolean {
     return this.identity !== null;
+  }
+  get currentDeviceId(): string | null {
+    return this.deviceKey?.id ?? null;
   }
   private get cacheKey(): string {
     return this.keyFor(this.profile.email);
@@ -244,6 +263,16 @@ export class VaultClient {
         challengeId: challenge.id,
         signature: signValue('authentication', challenge, identity),
         metadata,
+        ...(this.deviceKey
+          ? {
+              deviceId: this.deviceKey.id,
+              deviceSignature: signDetachedValue(
+                'device-authentication',
+                challenge,
+                this.deviceKey.signPrivate,
+              ),
+            }
+          : {}),
       },
       auth: false,
     });
@@ -496,6 +525,81 @@ export class VaultClient {
       body: proof,
     });
   }
+  async enrolCurrentDevice(label: string): Promise<string> {
+    if (this.deviceKey) {
+      const known = (await this.devices()).find((device) => device.id === this.deviceKey!.id);
+      if (known && !known.revokedAt) return this.deviceKey.id;
+      wipe(this.deviceKey.signPrivate);
+      this.deviceKey = null;
+    }
+    const generation = this.generation,
+      identity = this.active();
+    await this.ensureSession();
+    this.assertActive(generation);
+    const device = generateDeviceKey();
+    try {
+      await this.request('/account/devices', z.object({ id: z.string() }), {
+        method: 'POST',
+        body: encryptDeviceMetadata(device.id, device.publicKey, label, identity),
+      });
+    } catch (error) {
+      wipe(device.signPrivate);
+      throw error;
+    }
+    if (generation !== this.generation || !this.identity) {
+      wipe(device.signPrivate);
+      throw new Error('Device enrolment was interrupted.');
+    }
+    this.deviceKey = device;
+    return device.id;
+  }
+  exportDeviceKey(): string | null {
+    if (!this.deviceKey) return null;
+    return JSON.stringify({
+      id: this.deviceKey.id,
+      publicKey: this.deviceKey.publicKey,
+      signPrivate: encode(this.deviceKey.signPrivate),
+    });
+  }
+  importDeviceKey(value: string): void {
+    const parsed = z
+      .object({
+        id: z.uuid(),
+        publicKey: z.string().length(43),
+        signPrivate: z.string(),
+      })
+      .strict()
+      .parse(JSON.parse(value));
+    const signPrivate = decode(parsed.signPrivate);
+    if (!validateDeviceKey(parsed.publicKey, signPrivate)) {
+      wipe(signPrivate);
+      throw new Error('This device key does not match its public key.');
+    }
+    if (this.deviceKey) wipe(this.deviceKey.signPrivate);
+    this.deviceKey = { id: parsed.id, publicKey: parsed.publicKey, signPrivate };
+  }
+  async devices(): Promise<DeviceView[]> {
+    const identity = this.active();
+    await this.ensureSession();
+    const result = await this.request('/account/devices', deviceListSchema);
+    return result.devices.map((device) => ({
+      id: device.id,
+      label: decryptDeviceMetadata(device, identity),
+      createdAt: device.createdAt,
+      revokedAt: device.revokedAt,
+    }));
+  }
+  async revokeDevice(deviceId: string): Promise<void> {
+    z.uuid().parse(deviceId);
+    await this.ensureSession();
+    await this.request(`/account/devices/${deviceId}`, z.object({ ok: z.boolean() }), {
+      method: 'DELETE',
+    });
+    if (this.deviceKey?.id === deviceId) {
+      wipe(this.deviceKey.signPrivate);
+      this.deviceKey = null;
+    }
+  }
   private async persist(): Promise<void> {
     if (this.bundle)
       await this.cache.set(
@@ -510,6 +614,10 @@ export class VaultClient {
     recoveryKey?: string,
   ): Promise<string> {
     if (password.length < 12) throw new Error('Use a master password of at least 12 characters.');
+    if (this.deviceKey) {
+      wipe(this.deviceKey.signPrivate);
+      this.deviceKey = null;
+    }
     const generation = this.generation;
     await ready;
     if (generation !== this.generation) throw new Error('Account setup was interrupted.');
@@ -537,7 +645,11 @@ export class VaultClient {
     }
   }
   async login(email: string, password: string, secretKey: string): Promise<void> {
+    const deviceKey = this.deviceKey
+      ? { ...this.deviceKey, signPrivate: new Uint8Array(this.deviceKey.signPrivate) }
+      : null;
     this.lock();
+    this.deviceKey = deviceKey;
     const generation = this.generation,
       normalized = email.trim().toLowerCase();
     await ready;
@@ -591,6 +703,8 @@ export class VaultClient {
     }
     for (const key of this.keys.values()) wipe(key);
     this.keys.clear();
+    if (this.deviceKey) wipe(this.deviceKey.signPrivate);
+    this.deviceKey = null;
     this.identity = null;
     this.token = null;
     this.sessionId = null;
@@ -604,6 +718,15 @@ export class VaultClient {
       profile: this.profile,
       boxPrivate: encode(identity.boxPrivate),
       signPrivate: encode(identity.signPrivate),
+      ...(this.deviceKey
+        ? {
+            device: {
+              id: this.deviceKey.id,
+              publicKey: this.deviceKey.publicKey,
+              signPrivate: encode(this.deviceKey.signPrivate),
+            },
+          }
+        : {}),
     });
   }
   exportNativeCredentials(registrationVaultId?: string, allowInsecure = false): NativeCredentials {
@@ -677,7 +800,19 @@ export class VaultClient {
     await ready;
     if (generation !== this.generation) throw new Error('Device unlock was interrupted.');
     const device = z
-      .object({ profile: profileSchema, boxPrivate: z.string(), signPrivate: z.string() })
+      .object({
+        profile: profileSchema,
+        boxPrivate: z.string(),
+        signPrivate: z.string(),
+        device: z
+          .object({
+            id: z.uuid(),
+            publicKey: z.string().length(43),
+            signPrivate: z.string(),
+          })
+          .strict()
+          .optional(),
+      })
       .strict()
       .parse(JSON.parse(value));
     const raw = await this.cache.get(this.keyFor(device.profile.email));
@@ -701,21 +836,52 @@ export class VaultClient {
       known,
       known === device.profile ? cached.bundle.profile : device.profile,
     );
-    let profile = known;
+    let profile = known,
+      fetched = false;
     try {
       profile = await this.request(`/accounts/${encodeURIComponent(known.email)}`, profileSchema, {
         auth: false,
       });
       validateAccountProfile(profile, known);
+      fetched = true;
     } catch (error) {
       if (!(error instanceof NetworkError)) throw error;
     }
     if (generation !== this.generation) throw new Error('Device unlock was interrupted.');
     this.identity = restoreIdentity(profile, device.boxPrivate, device.signPrivate);
+    if (device.device) this.importDeviceKey(JSON.stringify(device.device));
     this.bundle = { ...cached.bundle, profile };
     this.pending = cached.pending;
     this.blobs = cached.blobs;
     try {
+      if (this.deviceKey && fetched) {
+        try {
+          const challenge = await this.request('/auth/challenge', challengeSchema, {
+            method: 'POST',
+            body: { accountId: this.identity.public.id },
+            auth: false,
+          });
+          this.assertActive(generation);
+          const status = await this.request('/auth/device-status', deviceStatusSchema, {
+            method: 'POST',
+            body: {
+              challengeId: challenge.id,
+              deviceId: this.deviceKey.id,
+              signature: signDetachedValue('device-status', challenge, this.deviceKey.signPrivate),
+            },
+            auth: false,
+          });
+          if (!status.registered)
+            throw new Error(
+              status.revoked
+                ? 'This device has been revoked. Sign in with your master password and Secret Key.'
+                : 'This device is no longer registered. Sign in with your master password and Secret Key.',
+            );
+        } catch (error) {
+          if (!(error instanceof NetworkError)) throw error;
+        }
+        this.assertActive(generation);
+      }
       this.loadKeys();
       await this.persist();
       await this.sync();

@@ -78,7 +78,12 @@ import {
 import { browserCache } from './cache';
 import { getDeviceUnlock, type DeviceUnlockStatus } from './device-unlock';
 import { Modal } from './modal';
-import { CredentialSettings, MfaSettings, SessionSettings } from './account-security';
+import {
+  CredentialSettings,
+  DeviceSettings,
+  MfaSettings,
+  SessionSettings,
+} from './account-security';
 
 export interface BrowserIntegration {
   authorizeServer?(url: string): Promise<void>;
@@ -161,7 +166,7 @@ function OtpDisplay({ value, onCopy }: { value: Totp; onCopy: (value: string) =>
     </div>
   );
 }
-function DeviceUnlockSettings({ client }: { client: VaultClient }) {
+function DeviceUnlockSettings({ client, label }: { client: VaultClient; label: string }) {
   const adapter = getDeviceUnlock();
   const [status, setStatus] = useState<DeviceUnlockStatus>(),
     [busy, setBusy] = useState(false),
@@ -190,13 +195,15 @@ function DeviceUnlockSettings({ client }: { client: VaultClient }) {
               setError('');
               void (async () => {
                 if (status.enabled) await adapter.remove();
-                else
+                else {
+                  await client.enrolCurrentDevice(label);
                   await adapter.save(
                     JSON.stringify({
                       apiUrl: client.apiUrl,
                       identity: client.exportDeviceIdentity(),
                     }),
                   );
+                }
                 if (!client.unlocked) {
                   await adapter.remove();
                   return;
@@ -951,6 +958,7 @@ export function App({
       | 'sessions'
       | 'mfa'
       | 'share-links'
+      | 'devices'
       | null
     >(null),
     [error, setError] = useState(''),
@@ -2043,6 +2051,7 @@ export function App({
       {modal === 'share-links' && (
         <ShareLinksModal client={client} onClose={() => setModal(null)} />
       )}
+      {modal === 'devices' && <DeviceSettings client={client} onClose={() => setModal(null)} />}
       {modal === 'settings' && (
         <Modal title="Account & security" onClose={() => setModal(null)}>
           <div className="modal-body">
@@ -2083,7 +2092,7 @@ export function App({
               Your vault locks after 5 minutes of inactivity. If you lose your master password and
               Secret Key, you can recover the account with the Recovery Key from your Emergency Kit.
             </p>
-            <DeviceUnlockSettings client={client} />
+            <DeviceUnlockSettings client={client} label={clientName} />
             <button className="button secondary full" onClick={() => setModal('credentials')}>
               Change password or Secret Key
             </button>
@@ -2095,6 +2104,9 @@ export function App({
             </button>
             <button className="button secondary full" onClick={() => setModal('share-links')}>
               Manage secure links
+            </button>
+            <button className="button secondary full" onClick={() => setModal('devices')}>
+              Manage devices
             </button>
             <button className="button secondary full" onClick={() => setModal('health')}>
               <Shield size={16} />

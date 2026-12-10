@@ -37,6 +37,7 @@ import {
   recordSchema,
   cipherSchema,
   shareLinkCreateSchema,
+  deviceRegistrationSchema,
   blobSchema,
   createVaultSchema,
   shareSchema,
@@ -56,6 +57,8 @@ const authBody = z
     challengeId: id,
     signature: z.string().max(100),
     metadata: sessionMetadataSchema.optional(),
+    deviceId: id.optional(),
+    deviceSignature: z.string().max(100).optional(),
   })
   .strict();
 const mfaVerifyBody = z
@@ -104,6 +107,7 @@ export class ApiController {
     challengeId: string,
     signature: string,
     purpose: 'auth' | 'mfa',
+    signatureMode: 'account' | 'none' = 'account',
   ): Promise<{ profile: Profile; challenge: z.infer<typeof challengeSchema> } | null> {
     const pending = (
       await rows<{ value: unknown }>(
@@ -127,7 +131,11 @@ export class ApiController {
     if (!row) throw new UnauthorizedException('Challenge expired or already used.');
     const challenge = challengeSchema.parse(row.value),
       profile = await this.store.account(challenge.accountId, db);
-    if (purpose === 'auth' && !verifyValue('authentication', challenge, signature, profile.signKey))
+    if (
+      purpose === 'auth' &&
+      signatureMode === 'account' &&
+      !verifyValue('authentication', challenge, signature, profile.signKey)
+    )
       return null;
     return { profile, challenge };
   }
@@ -135,14 +143,15 @@ export class ApiController {
     db: Database,
     profile: Profile,
     metadata: z.infer<typeof sessionMetadataSchema> | undefined,
+    deviceId?: string,
   ): Promise<{ token: string; expiresAt: string; sessionId: string }> {
     const token = randomBytes(32).toString('base64url'),
       sessionId = metadata?.id ?? randomUUID(),
       expiresAt = new Date(Date.now() + 8 * 60 * 60_000).toISOString();
     await db.query('DELETE FROM sessions WHERE expires_at<now()');
     await db.query(
-      'INSERT INTO sessions(token_hash,account_id,expires_at,id,created_at,last_used_at,metadata)VALUES($1,$2,$3,$4,now(),now(),$5)',
-      [tokenHash(token), profile.id, expiresAt, sessionId, metadata ?? null],
+      'INSERT INTO sessions(token_hash,account_id,expires_at,id,created_at,last_used_at,metadata,device_id)VALUES($1,$2,$3,$4,now(),now(),$5,$6)',
+      [tokenHash(token), profile.id, expiresAt, sessionId, metadata ?? null, deviceId ?? null],
     );
     await this.store.audit(db, profile.id, null, 'account.sign_in');
     return { token, expiresAt, sessionId };
@@ -255,8 +264,27 @@ export class ApiController {
     const result = await this.store.transaction(async (db) => {
       const consumed = await this.consumeChallenge(db, input.challengeId, input.signature, 'auth');
       if (!consumed) return null;
-      const { profile } = consumed;
+      const { profile, challenge } = consumed;
       if (!this.metadataValid(profile, input.metadata)) return null;
+      let deviceId: string | undefined;
+      if (input.deviceId || input.deviceSignature) {
+        if (!input.deviceId || !input.deviceSignature) return null;
+        const device = (
+          await rows<{ public_key: string; revoked_at: Date | null }>(
+            db,
+            'SELECT public_key,revoked_at FROM devices WHERE id=$1 AND account_id=$2',
+            [input.deviceId, profile.id],
+          )
+        )[0];
+        if (
+          !device ||
+          device.revoked_at ||
+          !verifyValue('device-authentication', challenge, input.deviceSignature, device.public_key)
+        )
+          return null;
+        await db.query('UPDATE devices SET last_seen_at=now() WHERE id=$1', [input.deviceId]);
+        deviceId = input.deviceId;
+      }
       const mfa = (
         await rows<{ secret_cipher: string | null }>(
           db,
@@ -274,6 +302,7 @@ export class ApiController {
             expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
             purpose: 'mfa' as const,
             secretHash: tokenHash(mfaToken),
+            ...(deviceId ? { deviceId } : {}),
           };
         await db.query(
           'INSERT INTO challenges(id,account_id,value,expires_at) VALUES($1,$2,$3,$4)',
@@ -281,11 +310,40 @@ export class ApiController {
         );
         return { mfaRequired: true as const, mfaChallengeId, mfaToken };
       }
-      return this.issueSession(db, profile, input.metadata);
+      return this.issueSession(db, profile, input.metadata, deviceId);
     });
     if (!result)
       throw new UnauthorizedException('Invalid authentication proof or session metadata.');
     return result;
+  }
+  @Post('auth/device-status') async deviceStatus(@Body() body: unknown) {
+    const input = z
+      .object({
+        challengeId: id,
+        deviceId: id,
+        signature: z.string().max(100),
+      })
+      .strict()
+      .parse(body);
+    await ready;
+    return this.store.transaction(async (db) => {
+      const consumed = await this.consumeChallenge(db, input.challengeId, '', 'auth', 'none');
+      if (!consumed) throw new UnauthorizedException('Invalid device proof.');
+      const { profile, challenge } = consumed,
+        device = (
+          await rows<{ public_key: string; revoked_at: Date | null }>(
+            db,
+            'SELECT public_key,revoked_at FROM devices WHERE id=$1 AND account_id=$2',
+            [input.deviceId, profile.id],
+          )
+        )[0];
+      if (!device) return { registered: false, revoked: false };
+      if (device.revoked_at) return { registered: false, revoked: true };
+      if (!verifyValue('device-status', challenge, input.signature, device.public_key))
+        throw new UnauthorizedException('Invalid device proof.');
+      await db.query('UPDATE devices SET last_seen_at=now() WHERE id=$1', [input.deviceId]);
+      return { registered: true, revoked: false };
+    });
   }
   @Post('auth/mfa/verify') async verifyMfa(@Body() body: unknown) {
     const input = mfaVerifyBody.parse(body);
@@ -307,7 +365,7 @@ export class ApiController {
       if (!(await this.verifyMfaCode(db, profile.id, input.code)))
         throw new UnauthorizedException('Invalid authenticator code.');
       if (!this.metadataValid(profile, input.metadata)) return null;
-      return this.issueSession(db, profile, input.metadata);
+      return this.issueSession(db, profile, input.metadata, challenge.deviceId);
     });
     if (!result)
       throw new UnauthorizedException('Invalid authentication proof or session metadata.');
@@ -439,6 +497,73 @@ export class ApiController {
       await db.query('DELETE FROM mfa_totp WHERE account_id=$1', [user]);
       await db.query('DELETE FROM mfa_recovery_codes WHERE account_id=$1', [user]);
       await this.store.audit(db, user, null, 'account.mfa_disabled');
+    });
+    return { ok: true };
+  }
+  @Post('account/devices') async registerDevice(@Req() request: Request, @Body() body: unknown) {
+    const user = await this.user(request),
+      input = deviceRegistrationSchema.parse(body);
+    if (input.accountId !== user)
+      throw new BadRequestException('Device registration belongs to another account.');
+    const profile = await this.store.account(user),
+      { signature, ...value } = input;
+    if (!verifyValue('device-metadata', value, signature, profile.signKey))
+      throw new BadRequestException('Invalid device registration signature.');
+    await ready;
+    try {
+      await this.store.pool.query(
+        'INSERT INTO devices(id,account_id,public_key,metadata)VALUES($1,$2,$3,$4)',
+        [input.id, user, input.publicKey, input],
+      );
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === '23505') {
+        const existing = await rows<{ account_id: string; public_key: string }>(
+          this.store.pool,
+          'SELECT account_id,public_key FROM devices WHERE id=$1',
+          [input.id],
+        );
+        if (existing[0]?.account_id === user && existing[0]?.public_key === input.publicKey)
+          return { id: input.id };
+        throw new ConflictException('This device identity is already registered.');
+      }
+      throw error;
+    }
+    await this.store.audit(this.store.pool, user, null, 'device.register', input.id);
+    return { id: input.id };
+  }
+  @Get('account/devices') async devices(@Req() request: Request) {
+    const user = await this.user(request);
+    const result = await rows<{
+      metadata: unknown;
+      created_at: Date;
+      revoked_at: Date | null;
+    }>(
+      this.store.pool,
+      'SELECT metadata,created_at,revoked_at FROM devices WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100',
+      [user],
+    );
+    return {
+      devices: result.map((row) => ({
+        ...deviceRegistrationSchema.parse(row.metadata),
+        createdAt: new Date(row.created_at).toISOString(),
+        revokedAt: row.revoked_at ? new Date(row.revoked_at).toISOString() : null,
+      })),
+    };
+  }
+  @Delete('account/devices/:deviceId') async revokeDevice(
+    @Req() request: Request,
+    @Param('deviceId') deviceParam: string,
+  ) {
+    const user = await this.user(request),
+      deviceId = id.parse(deviceParam);
+    await this.store.transaction(async (db) => {
+      const updated = await db.query(
+        'UPDATE devices SET revoked_at=COALESCE(revoked_at,now()) WHERE id=$1 AND account_id=$2 RETURNING id',
+        [deviceId, user],
+      );
+      if (!updated.rowCount) throw new NotFoundException('Device not found.');
+      await db.query('DELETE FROM sessions WHERE account_id=$1 AND device_id=$2', [user, deviceId]);
+      await this.store.audit(db, user, null, 'device.revoke', deviceId);
     });
     return { ok: true };
   }
