@@ -55,6 +55,8 @@ jobs:
           pnpm test:e2e
         env:
           DOVO_REUSE_API: '1'
+          # Throwaway CI-only key so MFA enrolment works against this API process.
+          MFA_ENCRYPTION_KEY: '0707070707070707070707070707070707070707070707070707070707070707'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
