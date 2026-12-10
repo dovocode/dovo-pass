@@ -213,6 +213,39 @@ export const itemHistorySchema = z
   .strict();
 export const blobSchema = z.object({ id, itemId: id, payload: cipherSchema }).strict();
 export type EncryptedBlob = z.infer<typeof blobSchema>;
+export const shareLinkCreateSchema = z
+  .object({
+    id,
+    vaultId: id,
+    itemId: id,
+    ciphertext: cipherSchema,
+    expiresAt: z.iso.datetime().optional(),
+    maxViews: z.number().int().positive().max(1000).optional(),
+  })
+  .strict();
+export const shareLinkViewSchema = z
+  .object({
+    id,
+    vaultId: id,
+    itemId: id,
+    views: z.number().int().nonnegative(),
+    maxViews: z.number().int().positive().max(1000).optional(),
+    expiresAt: z.iso.datetime().optional(),
+    revokedAt: z.iso.datetime().nullable().optional(),
+    createdAt: z.iso.datetime().optional(),
+  })
+  .strict();
+export type ShareLinkView = z.infer<typeof shareLinkViewSchema>;
+export const shareLinkListSchema = z
+  .object({ links: z.array(shareLinkViewSchema).max(100) })
+  .strict();
+export const shareLinkFetchSchema = z
+  .object({
+    ciphertext: cipherSchema,
+    expiresAt: z.iso.datetime().optional(),
+    views: z.number().int().nonnegative(),
+  })
+  .strict();
 export const itemSaveSchema = z
   .object({
     record: recordSchema,

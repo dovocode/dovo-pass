@@ -35,6 +35,8 @@ import {
   challengeSchema,
   itemSaveSchema,
   recordSchema,
+  cipherSchema,
+  shareLinkCreateSchema,
   blobSchema,
   createVaultSchema,
   shareSchema,
@@ -777,6 +779,114 @@ export class ApiController {
       await this.store.audit(db, user, vaultId, old ? 'item.update' : 'item.create', itemId);
     });
     return r;
+  }
+  @Post('share-links') async createShareLink(@Req() request: Request, @Body() body: unknown) {
+    const user = await this.user(request),
+      input = shareLinkCreateSchema.parse(body);
+    if (input.ciphertext.data.length > 3_000_000)
+      throw new BadRequestException('Shared item is too large.');
+    if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
+      throw new BadRequestException('Secure link expiry must be in the future.');
+    await this.store.transaction(async (db) => {
+      await this.lockVault(db, input.vaultId);
+      await this.store.membership(input.vaultId, user, db, true);
+      const item = await rows(db, 'SELECT id FROM records WHERE id=$1 AND vault_id=$2', [
+        input.itemId,
+        input.vaultId,
+      ]);
+      if (!item.length) throw new NotFoundException('Item not found.');
+      await db.query(
+        'INSERT INTO share_links(id,vault_id,item_id,owner_id,ciphertext,expires_at,max_views)VALUES($1,$2,$3,$4,$5,$6,$7)',
+        [
+          input.id,
+          input.vaultId,
+          input.itemId,
+          user,
+          input.ciphertext,
+          input.expiresAt ?? null,
+          input.maxViews ?? null,
+        ],
+      );
+      await this.store.audit(db, user, input.vaultId, 'share_link.create', input.itemId);
+    });
+    return { id: input.id };
+  }
+  @Get('share-links') async shareLinks(@Req() request: Request) {
+    const user = await this.user(request);
+    const result = await rows<{
+      id: string;
+      vault_id: string;
+      item_id: string;
+      views: number;
+      max_views: number | null;
+      expires_at: Date | null;
+      revoked_at: Date | null;
+      created_at: Date;
+    }>(
+      this.store.pool,
+      'SELECT id,vault_id,item_id,views,max_views,expires_at,revoked_at,created_at FROM share_links WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100',
+      [user],
+    );
+    return {
+      links: result.map((row) => ({
+        id: row.id,
+        vaultId: row.vault_id,
+        itemId: row.item_id,
+        views: row.views,
+        ...(row.max_views ? { maxViews: row.max_views } : {}),
+        ...(row.expires_at ? { expiresAt: new Date(row.expires_at).toISOString() } : {}),
+        revokedAt: row.revoked_at ? new Date(row.revoked_at).toISOString() : null,
+        createdAt: new Date(row.created_at).toISOString(),
+      })),
+    };
+  }
+  @Delete('share-links/:linkId') async revokeShareLink(
+    @Req() request: Request,
+    @Param('linkId') linkParam: string,
+  ) {
+    const user = await this.user(request),
+      linkId = id.parse(linkParam);
+    await this.store.transaction(async (db) => {
+      const updated = await db.query(
+        'UPDATE share_links SET revoked_at=COALESCE(revoked_at,now()) WHERE id=$1 AND owner_id=$2 RETURNING vault_id,item_id',
+        [linkId, user],
+      );
+      if (!updated.rowCount) throw new NotFoundException('Secure link not found.');
+      const row = updated.rows[0] as { vault_id: string; item_id: string };
+      await this.store.audit(db, user, row.vault_id, 'share_link.revoke', row.item_id);
+    });
+    return { ok: true };
+  }
+  @Get('share-links/:linkId') async fetchShareLink(@Param('linkId') linkParam: string) {
+    const linkId = id.parse(linkParam);
+    return this.store.transaction(async (db) => {
+      const row = (
+        await rows<{
+          ciphertext: unknown;
+          expires_at: Date | null;
+          max_views: number | null;
+          views: number;
+          revoked_at: Date | null;
+        }>(
+          db,
+          'SELECT ciphertext,expires_at,max_views,views,revoked_at FROM share_links WHERE id=$1 FOR UPDATE',
+          [linkId],
+        )
+      )[0];
+      if (
+        !row ||
+        row.revoked_at ||
+        (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) ||
+        (row.max_views !== null && row.views >= row.max_views)
+      )
+        throw new NotFoundException('This link is no longer available.');
+      await db.query('UPDATE share_links SET views=views+1 WHERE id=$1', [linkId]);
+      return {
+        ciphertext: cipherSchema.parse(row.ciphertext),
+        ...(row.expires_at ? { expiresAt: new Date(row.expires_at).toISOString() } : {}),
+        views: row.views + 1,
+      };
+    });
   }
   @Get('vaults/:vaultId/items/:itemId/history') async history(
     @Req() request: Request,

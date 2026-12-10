@@ -274,6 +274,38 @@ test('enrols in TOTP two-factor authentication and requires a code at sign-in', 
   await expect(page.getByRole('heading', { name: /^All items/ })).toBeVisible();
 });
 
+test('creates a secure share link, opens it anonymously and revokes it', async ({ page }) => {
+  await page.goto('/');
+  await create(page);
+  await page.getByRole('button', { name: 'New item', exact: true }).click();
+  await page.getByLabel('Item type').selectOption('note');
+  await page.getByLabel('Title', { exact: true }).fill('Shared e2e note');
+  await page.getByRole('textbox', { name: 'Secure note', exact: true }).fill('SHARED-E2E-NOTE');
+  await page.getByRole('button', { name: 'Save securely', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Shared e2e note', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Secure link', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Secure share link', exact: true });
+  await dialog.getByRole('button', { name: 'Create secure link', exact: true }).click();
+  const url = await dialog.getByLabel('Secure link URL', { exact: true }).inputValue();
+  expect(url).toMatch(/#\/share\/[0-9a-f-]{36}#[A-Za-z0-9_-]{43}$/);
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  const recipient = await page.context().newPage();
+  await recipient.goto(url);
+  await expect(
+    recipient.getByRole('heading', { name: 'Shared e2e note', exact: true }),
+  ).toBeVisible();
+  await expect(recipient.getByText('SHARED-E2E-NOTE', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Account & security', exact: true }).click();
+  await page.getByRole('button', { name: 'Manage secure links', exact: true }).click();
+  const manage = page.getByRole('dialog', { name: 'Secure share links', exact: true });
+  await expect(manage.getByText('Shared e2e note', { exact: true })).toBeVisible();
+  page.once('dialog', (confirmation) => void confirmation.accept());
+  await manage.getByRole('button', { name: 'Revoke link', exact: true }).click();
+  await expect(manage.getByText(/revoked/)).toBeVisible();
+  await recipient.reload();
+  await expect(recipient.getByRole('alert')).toContainText('no longer available');
+});
+
 test('manages encrypted session names, ends individual and other sessions and permits explicit sign-in again', async ({
   page,
   browser,

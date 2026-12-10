@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(account_id, code_hash)
 );
+CREATE TABLE IF NOT EXISTS share_links (
+  id uuid PRIMARY KEY, vault_id uuid NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+  item_id uuid NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+  owner_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  ciphertext jsonb NOT NULL, expires_at timestamptz, max_views integer,
+  views integer NOT NULL DEFAULT 0, revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS share_links_by_owner ON share_links(owner_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS agents (
   id uuid PRIMARY KEY, owner_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   name text, metadata jsonb, box_key text NOT NULL, token_hash text NOT NULL UNIQUE

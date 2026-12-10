@@ -488,6 +488,24 @@ export function decryptItem(
   if (item.id !== record.id) throw new Error('Item identity does not match.');
   return item;
 }
+export function sealShareLink(id: string, item: Item): { key: string; ciphertext: Cipher } {
+  itemSchema.parse(item);
+  const key = random(32);
+  try {
+    return { key: encode(key), ciphertext: encryptJson(item, key, `share-link:${id}:v1`) };
+  } finally {
+    wipe(key);
+  }
+}
+export function openShareLink(id: string, key: string, ciphertext: Cipher): Item {
+  const bytes = decode(key.trim());
+  try {
+    if (bytes.length !== 32) throw new Error('This secure link is incomplete or damaged.');
+    return decryptJson(ciphertext, bytes, `share-link:${id}:v1`, itemSchema);
+  } finally {
+    wipe(bytes);
+  }
+}
 export function generateAgentKeys(): { publicKey: string; privateKey: string } {
   const keys = sodium.crypto_box_keypair();
   try {

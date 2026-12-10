@@ -24,6 +24,7 @@ import {
   Archive,
   RotateCcw,
   History,
+  Share2,
   Tags,
   Settings2,
   Terminal,
@@ -54,6 +55,8 @@ import {
   parseTotpSetup,
   totpSetupUri,
   totpCode,
+  openShareLink,
+  type ShareLinkView,
   deviceUnlockPayloadSchema,
   prepareImport,
   decodeImportFile,
@@ -214,6 +217,250 @@ function DeviceUnlockSettings({ client }: { client: VaultClient }) {
         </p>
       )}
     </div>
+  );
+}
+function parseShareRouteLink(): { id: string; key: string } | null {
+  const match =
+    /^#\/share\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})#([A-Za-z0-9_-]{43})$/.exec(
+      window.location.hash,
+    );
+  return match ? { id: match[1]!, key: match[2]! } : null;
+}
+function ShareLinkPage({ apiUrl, id, linkKey }: { apiUrl: string; id: string; linkKey: string }) {
+  const [item, setItem] = useState<Item>(),
+    [error, setError] = useState('');
+  useEffect(() => {
+    let live = true;
+    const client = new VaultClient(apiUrl, browserCache);
+    client
+      .fetchShareLink(id)
+      .then((fetched) => {
+        if (live) setItem(openShareLink(id, linkKey, fetched.ciphertext));
+      })
+      .catch((e) => {
+        if (live) setError(errorMessage(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [apiUrl, id, linkKey]);
+  return (
+    <main className="auth-main">
+      <div className="auth-form">
+        <div className="eyebrow">SHARED WITH DOVO PASS</div>
+        {!item && !error && <p role="status">Loading secure link…</p>}
+        {error && (
+          <div role="alert" className="error">
+            {error}
+          </div>
+        )}
+        {item && (
+          <>
+            <h2>{item.title}</h2>
+            <p className="muted">{templates[item.kind].label} · read-only snapshot</p>
+            {item.fields
+              .filter((f) => f.value)
+              .map((f) => (
+                <label key={f.id}>
+                  {f.label}
+                  <input readOnly value={f.value} className="mono" />
+                </label>
+              ))}
+            {item.totp && (
+              <OtpDisplay
+                value={item.totp}
+                onCopy={(code) => {
+                  void navigator.clipboard?.writeText(code).catch(() => {});
+                }}
+              />
+            )}
+            {!!item.notes && (
+              <>
+                <label>Notes</label>
+                <p>{item.notes}</p>
+              </>
+            )}
+            {!!item.attachments.length && (
+              <p className="muted">Attachments are not included in secure links.</p>
+            )}
+            <p className="muted">This snapshot does not change when the original item changes.</p>
+          </>
+        )}
+      </div>
+    </main>
+  );
+}
+function ShareLinkModal({
+  client,
+  vaultId,
+  itemId,
+  itemTitle,
+  onClose,
+}: {
+  client: VaultClient;
+  vaultId: string;
+  itemId: string;
+  itemTitle: string;
+  onClose: () => void;
+}) {
+  const [expiry, setExpiry] = useState('none'),
+    [maxViews, setMaxViews] = useState(''),
+    [url, setUrl] = useState(''),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState('');
+  async function create() {
+    setBusy(true);
+    setError('');
+    try {
+      const views = maxViews.trim() ? Number(maxViews) : undefined;
+      if (views !== undefined && (!Number.isInteger(views) || views < 1 || views > 1000))
+        throw new Error('View limit must be between 1 and 1000.');
+      const link = await client.createShareLink(vaultId, itemId, {
+        ...(expiry !== 'none' ? { expiresInHours: Number(expiry) } : {}),
+        ...(views ? { maxViews: views } : {}),
+      });
+      setUrl(`${window.location.origin}/#/share/${link.id}#${link.key}`);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title="Secure share link" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          Create a read-only link to a snapshot of “{itemTitle}”. Anyone who opens the link can view
+          it until it expires, reaches its view limit, or you revoke it. The decryption key stays in
+          the link itself and is never sent to the server. Attachments are not included.
+        </p>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {url ? (
+          <>
+            <label>
+              Secure link URL
+              <input
+                readOnly
+                value={url}
+                className="mono"
+                onFocus={(e) => e.currentTarget.select()}
+              />
+            </label>
+            <button
+              className="button secondary full"
+              onClick={() => {
+                void navigator.clipboard?.writeText(url).catch(() => {});
+              }}
+            >
+              Copy link
+            </button>
+            <button className="button full" onClick={onClose}>
+              Done
+            </button>
+          </>
+        ) : (
+          <>
+            <label>
+              Expires
+              <select value={expiry} onChange={(e) => setExpiry(e.target.value)} disabled={busy}>
+                <option value="none">No expiry</option>
+                <option value="1">After 1 hour</option>
+                <option value="24">After 24 hours</option>
+                <option value="168">After 7 days</option>
+              </select>
+            </label>
+            <label>
+              Maximum views (optional)
+              <input
+                inputMode="numeric"
+                value={maxViews}
+                onChange={(e) => setMaxViews(e.target.value)}
+                placeholder="No limit"
+                disabled={busy}
+              />
+            </label>
+            <button className="button full" disabled={busy} onClick={() => void create()}>
+              {busy ? 'Creating…' : 'Create secure link'}
+            </button>
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+function ShareLinksModal({ client, onClose }: { client: VaultClient; onClose: () => void }) {
+  const [links, setLinks] = useState<ShareLinkView[]>(),
+    [error, setError] = useState(''),
+    [busy, setBusy] = useState(false);
+  async function load() {
+    setLinks(await client.listShareLinks());
+  }
+  useEffect(() => {
+    let live = true;
+    load().catch((e) => {
+      if (live) setError(errorMessage(e));
+    });
+    return () => {
+      live = false;
+    };
+  }, [client]);
+  async function revoke(link: ShareLinkView) {
+    if (!window.confirm('Revoke this secure link? Anyone using it will lose access immediately.'))
+      return;
+    setBusy(true);
+    setError('');
+    try {
+      await client.revokeShareLink(link.id);
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const titleFor = (link: ShareLinkView) =>
+    client.vaults.find((v) => v.id === link.vaultId)?.items.find((i) => i.id === link.itemId)
+      ?.title ?? 'Deleted item';
+  return (
+    <Modal title="Secure share links" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          Links you created. Revoking a link stops it immediately; deleting an item also deletes its
+          links.
+        </p>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {!links && !error && <p role="status">Loading…</p>}
+        {links && links.length === 0 && <p role="status">No secure links yet.</p>}
+        {links?.map((link) => (
+          <div className="health-result" key={link.id}>
+            <strong>{titleFor(link)}</strong>
+            <small>
+              {link.views} view{link.views === 1 ? '' : 's'}
+              {link.maxViews ? ` of ${link.maxViews}` : ''}
+              {link.expiresAt ? ` · expires ${new Date(link.expiresAt).toLocaleString()}` : ''}
+              {link.revokedAt ? ' · revoked' : ''}
+            </small>
+            {!link.revokedAt && (
+              <button
+                className="button secondary small"
+                disabled={busy}
+                onClick={() => void revoke(link)}
+              >
+                Revoke link
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    </Modal>
   );
 }
 function MfaPromptModal({
@@ -689,6 +936,10 @@ export function App({
     [selection, setSelection] = useState<Selection | null>(null),
     [editor, setEditor] = useState<{ vaultId: string; item: Item } | null>(null),
     [historyItem, setHistoryItem] = useState<{ vaultId: string; itemId: string } | null>(null),
+    [shareItem, setShareItem] = useState<{ vaultId: string; itemId: string; title: string } | null>(
+      null,
+    ),
+    [shareRoute] = useState(parseShareRouteLink),
     [modal, setModal] = useState<
       | 'create-vault'
       | 'share'
@@ -699,6 +950,7 @@ export function App({
       | 'credentials'
       | 'sessions'
       | 'mfa'
+      | 'share-links'
       | null
     >(null),
     [error, setError] = useState(''),
@@ -753,6 +1005,7 @@ export function App({
     setSelection(null);
     setEditor(null);
     setHistoryItem(null);
+    setShareItem(null);
     setModal(null);
     setSidebar(false);
     setRevealed([]);
@@ -835,6 +1088,8 @@ export function App({
       setBusy(false);
     }
   }
+  if (shareRoute)
+    return <ShareLinkPage apiUrl={defaultApiUrl} id={shareRoute.id} linkKey={shareRoute.key} />;
   if (!client)
     return (
       <>
@@ -1530,6 +1785,21 @@ export function App({
                     <History size={14} /> Item history
                   </button>
                   {selected.vault.role !== 'viewer' && (
+                    <button
+                      className="button secondary small"
+                      disabled={busy}
+                      onClick={() =>
+                        setShareItem({
+                          vaultId: selected.vault.id,
+                          itemId: selected.item.id,
+                          title: selected.item.title,
+                        })
+                      }
+                    >
+                      <Share2 size={14} /> Secure link
+                    </button>
+                  )}
+                  {selected.vault.role !== 'viewer' && (
                     <div className="item-lifecycle">
                       {selected.item.trashedAt ? (
                         <>
@@ -1675,6 +1945,15 @@ export function App({
           }}
         />
       )}
+      {shareItem && (
+        <ShareLinkModal
+          client={client}
+          vaultId={shareItem.vaultId}
+          itemId={shareItem.itemId}
+          itemTitle={shareItem.title}
+          onClose={() => setShareItem(null)}
+        />
+      )}
       {editor && (
         <Editor
           key={editor.item.id}
@@ -1761,6 +2040,9 @@ export function App({
       )}
       {modal === 'sessions' && <SessionSettings client={client} onClose={() => setModal(null)} />}
       {modal === 'mfa' && <MfaSettings client={client} onClose={() => setModal(null)} />}
+      {modal === 'share-links' && (
+        <ShareLinksModal client={client} onClose={() => setModal(null)} />
+      )}
       {modal === 'settings' && (
         <Modal title="Account & security" onClose={() => setModal(null)}>
           <div className="modal-body">
@@ -1810,6 +2092,9 @@ export function App({
             </button>
             <button className="button secondary full" onClick={() => setModal('mfa')}>
               Two-factor authentication
+            </button>
+            <button className="button secondary full" onClick={() => setModal('share-links')}>
+              Manage secure links
             </button>
             <button className="button secondary full" onClick={() => setModal('health')}>
               <Shield size={16} />

@@ -33,6 +33,9 @@ import {
   totpStartSchema,
   recoveryCodesSchema,
   authChallengeResponseSchema,
+  shareLinkListSchema,
+  shareLinkFetchSchema,
+  type ShareLinkView,
   type MfaStatus,
   type CredentialChange,
   type Bundle,
@@ -68,6 +71,7 @@ import {
   attachmentContext,
   generateAgentKeys,
   sealGrant,
+  sealShareLink,
   encryptAgent,
   decryptAgent,
   canonical,
@@ -1013,6 +1017,57 @@ export class VaultClient {
       [],
       current,
     );
+  }
+  async createShareLink(
+    vaultId: string,
+    itemId: string,
+    options: { expiresInHours?: number; maxViews?: number } = {},
+  ): Promise<{ id: string; key: string }> {
+    const item = this.item(vaultId, itemId);
+    if (!item) throw new Error('Item not found.');
+    if (
+      options.expiresInHours !== undefined &&
+      (!Number.isInteger(options.expiresInHours) ||
+        options.expiresInHours < 1 ||
+        options.expiresInHours > 8760)
+    )
+      throw new Error('Link expiry must be between 1 hour and 1 year.');
+    if (
+      options.maxViews !== undefined &&
+      (!Number.isInteger(options.maxViews) || options.maxViews < 1 || options.maxViews > 1000)
+    )
+      throw new Error('Link view limit must be between 1 and 1000.');
+    await this.ensureSession();
+    const linkId = uuid(),
+      { key, ciphertext } = sealShareLink(linkId, item);
+    await this.request('/share-links', z.object({ id: z.string() }), {
+      method: 'POST',
+      body: {
+        id: linkId,
+        vaultId,
+        itemId,
+        ciphertext,
+        ...(options.expiresInHours
+          ? { expiresAt: new Date(Date.now() + options.expiresInHours * 3_600_000).toISOString() }
+          : {}),
+        ...(options.maxViews ? { maxViews: options.maxViews } : {}),
+      },
+    });
+    return { id: linkId, key };
+  }
+  async listShareLinks(): Promise<ShareLinkView[]> {
+    await this.ensureSession();
+    const result = await this.request('/share-links', shareLinkListSchema);
+    return result.links;
+  }
+  async revokeShareLink(linkId: string): Promise<void> {
+    await this.ensureSession();
+    await this.request(`/share-links/${linkId}`, z.object({ ok: z.boolean() }), {
+      method: 'DELETE',
+    });
+  }
+  async fetchShareLink(linkId: string): Promise<z.infer<typeof shareLinkFetchSchema>> {
+    return this.request(`/share-links/${linkId}`, shareLinkFetchSchema, { auth: false });
   }
   async permanentlyDeleteItem(vaultId: string, itemId: string): Promise<void> {
     const generation = this.generation,

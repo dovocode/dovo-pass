@@ -1962,13 +1962,33 @@ function ItemSheet({
   const [revealed, setRevealed] = useState<string[]>([]),
     [error, setError] = useState(''),
     [history, setHistory] = useState<ItemHistoryEntry[]>(),
-    [historyBusy, setHistoryBusy] = useState(false);
+    [historyBusy, setHistoryBusy] = useState(false),
+    [shareUrl, setShareUrl] = useState('');
   const item = selected.item;
   async function loadHistory() {
     setHistoryBusy(true);
     setError('');
     try {
       setHistory(await client.itemHistory(selected.vaultId, item.id));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+  async function createShareLink() {
+    const webUrl = process.env.EXPO_PUBLIC_WEB_URL?.replace(/\/$/, '');
+    if (!webUrl) {
+      setError(
+        'Secure links are created from the web app. Open Dovo Pass in a browser to create one.',
+      );
+      return;
+    }
+    setHistoryBusy(true);
+    setError('');
+    try {
+      const link = await client.createShareLink(selected.vaultId, item.id);
+      setShareUrl(`${webUrl}/#/share/${link.id}#${link.key}`);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -2073,6 +2093,20 @@ function ItemSheet({
       <Button secondary onPress={onShare}>
         Vault sharing
       </Button>
+      {writable && (
+        <Button secondary disabled={historyBusy} onPress={() => void createShareLink()}>
+          Secure share link
+        </Button>
+      )}
+      {!!shareUrl && (
+        <View style={s.card}>
+          <Text style={s.cardTitle}>Secure link</Text>
+          <Text selectable style={s.muted}>
+            {shareUrl}
+          </Text>
+          <Text style={s.muted}>Anyone with this link can view this snapshot. Keep it secret.</Text>
+        </View>
+      )}
       <Button secondary disabled={historyBusy} onPress={() => void loadHistory()}>
         Item history
       </Button>

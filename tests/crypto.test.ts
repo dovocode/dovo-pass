@@ -14,6 +14,9 @@ import {
   decryptItem,
   sealGrant,
   openGrant,
+  sealShareLink,
+  openShareLink,
+  encode,
   generateAgentKeys,
   type Item,
 } from '../packages/core/src/index';
@@ -116,5 +119,30 @@ describe('vault confidentiality and integrity', () => {
     ).toThrow();
     const other = generateAgentKeys();
     expect(() => openGrant(grant, other.publicKey, other.privateKey, owner.public)).toThrow();
+  });
+  it('seals a share-link snapshot to its fragment key only', () => {
+    const item: Item = {
+      id: uuid(),
+      kind: 'login',
+      title: 'SHARED-ITEM',
+      fields: [{ id: 'password', type: 'secret', label: 'Password', value: 'SHARED-PASSWORD' }],
+      notes: 'shared note',
+      attachments: [],
+      favorite: false,
+      updatedAt: new Date().toISOString(),
+    };
+    const id = uuid(),
+      sealed = sealShareLink(id, item);
+    expect(JSON.stringify(sealed.ciphertext)).not.toContain('SHARED-PASSWORD');
+    expect(openShareLink(id, sealed.key, sealed.ciphertext)).toEqual(item);
+    expect(() => openShareLink(id, encode(random()), sealed.ciphertext)).toThrow();
+    expect(() => openShareLink(uuid(), sealed.key, sealed.ciphertext)).toThrow();
+    expect(() =>
+      openShareLink(id, sealed.key, {
+        ...sealed.ciphertext,
+        data: `${sealed.ciphertext.data[0] === 'A' ? 'B' : 'A'}${sealed.ciphertext.data.slice(1)}`,
+      }),
+    ).toThrow();
+    expect(() => openShareLink(id, 'not-a-key', sealed.ciphertext)).toThrow();
   });
 });
