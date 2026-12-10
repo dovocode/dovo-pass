@@ -6,7 +6,7 @@ Pod::Spec.new do |s|
   s.license = { :type => 'Private' }
   s.author = 'Dovocode'
   s.source = { :git => 'https://github.com/dovocode/dovo-pass.git' }
-  s.platform = :ios, '17.0'
+  s.platform = :ios, '15.5'
   s.source_files = 'DovoPasskeys.{h,m}'
   s.public_header_files = 'DovoPasskeys.h'
   s.frameworks = 'Security', 'SystemConfiguration'
