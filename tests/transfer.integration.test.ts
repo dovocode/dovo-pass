@@ -1,5 +1,6 @@
 import { beforeAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
+import { strToU8, zipSync } from 'fflate';
 import {
   ready,
   VaultClient,
@@ -267,5 +268,85 @@ suite('encrypted migration against central API', () => {
     expect(client.vaults[0]!.items).toHaveLength(1);
     disposeImport(plan);
     client.lock();
+  });
+  it('imports a 1PUX export with document attachments into the selected vault', async () => {
+    const destination = await account(),
+      vaultId = destination.client.vaults[0]!.id,
+      pdf = new TextEncoder().encode('PUX-INTEGRATION-PDF'),
+      wire: string[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (...args: Parameters<typeof fetch>) => {
+        if (args[1]?.body) wire.push(String(args[1].body));
+        return originalFetch(...args);
+      }),
+    );
+    const plan = await prepareImport(
+      '1password-1pux',
+      zipSync({
+        'export.attributes': strToU8(JSON.stringify({ version: 3 })),
+        'export.data': strToU8(
+          JSON.stringify({
+            accounts: [
+              {
+                attrs: { uuid: 'acct-1' },
+                vaults: [
+                  {
+                    attrs: { uuid: 'vault-1', name: 'Personal' },
+                    items: [
+                      {
+                        uuid: 'i1',
+                        overview: { title: 'PUX-INT-LOGIN', url: 'https://example.com/' },
+                        details: {
+                          loginFields: [
+                            { value: 'pux-user', designation: 'username' },
+                            { value: 'PUX-INT-PASSWORD', designation: 'password' },
+                          ],
+                        },
+                      },
+                      {
+                        uuid: 'i2',
+                        overview: { title: 'PUX-INT-DOC' },
+                        details: {
+                          documentAttributes: {
+                            fileName: 'doc.pdf',
+                            documentId: 'doc9',
+                            decryptedSize: pdf.length,
+                          },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+        'files/doc9___doc.pdf': pdf,
+      }),
+    );
+    const outcome = await destination.client.importItems(vaultId, plan);
+    vi.unstubAllGlobals();
+    expect(outcome).toEqual({ imported: 2, skipped: 0, queued: 0 });
+    for (const body of wire) {
+      expect(body).not.toContain('PUX-INT-PASSWORD');
+      expect(body).not.toContain('PUX-INTEGRATION-PDF');
+    }
+    const fresh = new VaultClient(api!, cache());
+    await fresh.login(destination.client.profile.email, password, destination.secretKey);
+    const items = fresh.vaults[0]!.items;
+    expect(items.map((i) => i.title)).toEqual(
+      expect.arrayContaining(['PUX-INT-LOGIN', 'PUX-INT-DOC']),
+    );
+    const login = items.find((i) => i.title === 'PUX-INT-LOGIN')!;
+    expect(login.fields.find((f) => f.id === 'password')!.value).toBe('PUX-INT-PASSWORD');
+    const document = items.find((i) => i.title === 'PUX-INT-DOC')!;
+    expect(document.attachments).toHaveLength(1);
+    const meta = document.attachments[0]!;
+    expect(new TextDecoder().decode(await fresh.attachment(vaultId, document.id, meta.id))).toBe(
+      'PUX-INTEGRATION-PDF',
+    );
+    disposeImport(plan);
   });
 });

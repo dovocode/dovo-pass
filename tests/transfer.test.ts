@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi, afterEach } from 'vitest';
+import { strToU8, zipSync } from 'fflate';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -317,5 +318,164 @@ describe('encrypted backup restore', () => {
         credentials(),
       ),
     ).rejects.toThrow('not a supported');
+  });
+});
+describe('1Password 1PUX parsing', () => {
+  function pux(items: unknown[], files: Record<string, Uint8Array> = {}): Uint8Array {
+    return zipSync({
+      'export.attributes': strToU8(
+        JSON.stringify({ version: 3, description: '1Password Unencrypted Export', createdAt: 1 }),
+      ),
+      'export.data': strToU8(
+        JSON.stringify({
+          accounts: [
+            {
+              attrs: { uuid: 'acct-1', email: 'wendy@example.com' },
+              vaults: [{ attrs: { uuid: 'vault-1', name: 'Personal' }, items }],
+            },
+          ],
+        }),
+      ),
+      ...files,
+    });
+  }
+  it('maps logins, custom secret fields, TOTP, history, tags and document files', async () => {
+    const pdf = new TextEncoder().encode('PRIVATE-PDF-BYTES');
+    const plan = await prepareImport(
+      '1password-1pux',
+      pux(
+        [
+          {
+            uuid: 'item-1',
+            favIndex: 1,
+            state: 'active',
+            createdAt: 1614298956,
+            updatedAt: 1635346445,
+            categoryUuid: '001',
+            overview: {
+              title: 'Dropbox',
+              url: 'https://www.dropbox.com/',
+              tags: ['Work'],
+            },
+            details: {
+              loginFields: [
+                { value: 'wendy@example.com', designation: 'username', fieldType: 'E' },
+                { value: 'PUX-PASSWORD-1', designation: 'password', fieldType: 'P' },
+              ],
+              notesPlain: 'note from 1p',
+              passwordHistory: [{ value: 'PUX-OLD-PASSWORD', time: 1458322355 }],
+              sections: [
+                {
+                  title: 'Security',
+                  name: 'Section_x',
+                  fields: [
+                    { title: 'PIN', id: 'pin', value: { concealed: 'PUX-PIN-1234' } },
+                    {
+                      title: 'One-time password',
+                      id: 'otp',
+                      value: { totp: 'otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' },
+                    },
+                    {
+                      title: 'Recovery email',
+                      id: 'remail',
+                      value: { email: 'backup@example.com' },
+                    },
+                    { title: 'Signup date', id: 'sdate', value: { date: 1614298956 } },
+                  ],
+                },
+              ],
+            },
+          },
+          {
+            uuid: 'item-2',
+            state: 'archived',
+            updatedAt: 1635346445,
+            overview: { title: 'Passport scan', urls: [] },
+            details: {
+              documentAttributes: {
+                fileName: 'scan.pdf',
+                documentId: 'doc1',
+                decryptedSize: pdf.length,
+              },
+            },
+          },
+          {
+            uuid: 'item-3',
+            overview: { title: 'Plain note' },
+            details: { notesPlain: 'just a note' },
+          },
+        ],
+        { 'files/doc1___scan.pdf': pdf },
+      ),
+    );
+    expect(plan.entries).toHaveLength(3);
+    const [login, document, note] = plan.entries;
+    expect(login!.item).toMatchObject({
+      kind: 'login',
+      title: 'Dropbox',
+      favorite: true,
+      tags: ['Work'],
+    });
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ id: 'username', value: 'wendy@example.com' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ id: 'password', type: 'secret', value: 'PUX-PASSWORD-1' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ id: 'website', type: 'url', value: 'https://www.dropbox.com/' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ label: 'PIN', type: 'secret', value: 'PUX-PIN-1234' }),
+    );
+    expect(login!.item.fields).toContainEqual(
+      expect.objectContaining({ label: 'Signup date', type: 'date', value: '2021-02-26' }),
+    );
+    expect(login!.item.totp?.secret).toBe('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    expect(login!.item.notes).toContain('PUX-OLD-PASSWORD');
+    expect(login!.item.archivedAt).toBeUndefined();
+    expect(document!.item.kind).toBe('document');
+    expect(document!.item.archivedAt).toBe('2021-10-27T14:54:05.000Z');
+    expect(document!.attachments).toHaveLength(1);
+    expect(document!.item.attachments[0]).toMatchObject({
+      name: 'scan.pdf',
+      mime: 'application/pdf',
+      size: pdf.length,
+    });
+    expect(new TextDecoder().decode(document!.attachments[0]!.bytes)).toBe('PRIVATE-PDF-BYTES');
+    expect(note!.item.kind).toBe('note');
+    disposeImport(plan);
+  });
+  it('rejects non-ZIP input, missing export.data and oversized documents without leaking secrets', async () => {
+    await expect(
+      prepareImport('1password-1pux', strToU8('PUX-PASSWORD-1 not a zip')),
+    ).rejects.toThrow('not a valid 1PUX ZIP');
+    const noData = zipSync({ 'export.attributes': strToU8('{}') });
+    await expect(prepareImport('1password-1pux', noData)).rejects.toThrow('no export.data');
+    const bigFile = pux(
+      [
+        {
+          uuid: 'item-big',
+          overview: { title: 'Big doc' },
+          details: {
+            documentAttributes: {
+              fileName: 'big.bin',
+              documentId: 'big1',
+              decryptedSize: 6_000_000,
+            },
+          },
+        },
+      ],
+      { 'files/big1___big.bin': new Uint8Array(6 * 1024 * 1024) },
+    );
+    const bigPlan = await prepareImport('1password-1pux', bigFile);
+    expect(bigPlan.entries).toHaveLength(1);
+    expect(bigPlan.entries[0]!.attachments).toHaveLength(0);
+    expect(bigPlan.warnings.join('\n')).toContain('were skipped');
+    disposeImport(bigPlan);
+    const stringError = await prepareImport('1password-1pux', 'PUX-PASSWORD-1 as text').catch(
+      (e: unknown) => e,
+    );
+    expect((stringError as Error).message).toContain('ZIP file');
   });
 });

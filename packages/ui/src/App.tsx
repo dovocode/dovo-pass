@@ -3125,14 +3125,20 @@ function ImportVault({
     try {
       if (file.size > MAX_IMPORT_BYTES) throw new Error('Import files must be at most 64 MiB.');
       const bytes = new Uint8Array(await file.arrayBuffer());
-      let source: string;
+      let next: ImportPlan;
       try {
-        source = decodeImportFile(bytes);
+        next = await prepareImport(
+          format,
+          format === '1password-1pux' ? bytes : decodeImportFile(bytes),
+          { password, secretKey },
+        );
       } finally {
         wipe(bytes);
       }
-      if (generation !== lifecycle.current || !client.unlocked) return;
-      const next = await prepareImport(format, source, { password, secretKey });
+      if (generation !== lifecycle.current || !client.unlocked) {
+        disposeImport(next);
+        return;
+      }
       if (generation !== lifecycle.current || !client.unlocked) {
         disposeImport(next);
         return;
@@ -3219,7 +3225,13 @@ function ImportVault({
                 ref={input}
                 aria-label="Import file"
                 type="file"
-                accept={format === 'dovo-backup' ? '.json' : '.csv'}
+                accept={
+                  format === 'dovo-backup'
+                    ? '.json'
+                    : format === '1password-1pux'
+                      ? '.1pux,.zip'
+                      : '.csv'
+                }
                 disabled={busy}
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
               />
@@ -3253,10 +3265,15 @@ function ImportVault({
                   />
                 </label>
               </>
+            ) : format === '1password-1pux' ? (
+              <p className="muted">
+                1PUX exports contain plaintext secrets, including document files. Keep the source
+                only as long as needed to verify migration.
+              </p>
             ) : (
               <p className="muted">
                 CSV exports contain plaintext secrets. Keep the source only as long as needed to
-                verify migration. Rich ZIP/1PUX exports are not supported yet.
+                verify migration.
               </p>
             )}
             <button

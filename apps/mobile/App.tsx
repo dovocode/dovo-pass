@@ -2923,14 +2923,20 @@ function ImportVault({
       cached = new File(picked.assets[0]!.uri);
       if (cached.size > MAX_IMPORT_BYTES) throw new Error('Import files must be at most 64 MiB.');
       const bytes = await cached.bytes();
-      let source: string;
+      let next: ImportPlan;
       try {
-        source = decodeImportFile(bytes);
+        next = await prepareImport(
+          format,
+          format === '1password-1pux' ? bytes : decodeImportFile(bytes),
+          { password, secretKey },
+        );
       } finally {
         wipe(bytes);
       }
-      if (generation !== lifecycle.current || !client.unlocked) return;
-      const next = await prepareImport(format, source, { password, secretKey });
+      if (generation !== lifecycle.current || !client.unlocked) {
+        disposeImport(next);
+        return;
+      }
       if (generation !== lifecycle.current || !client.unlocked) {
         disposeImport(next);
         return;
@@ -3024,10 +3030,15 @@ function ImportVault({
                 editable={!busy}
               />
             </>
+          ) : format === '1password-1pux' ? (
+            <Text style={s.muted}>
+              1PUX exports contain plaintext secrets, including document files. Keep the source only
+              as long as needed to verify migration.
+            </Text>
           ) : (
             <Text style={s.muted}>
               CSV exports contain plaintext secrets. Keep the source only as long as needed to
-              verify migration. Rich ZIP/1PUX exports are not supported yet.
+              verify migration.
             </Text>
           )}
           <Button

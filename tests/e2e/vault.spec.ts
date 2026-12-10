@@ -1,5 +1,6 @@
 import { test, expect, chromium, type Page } from '@playwright/test';
 import { totpCode, type Totp } from '../../packages/core/src/index';
+import { strToU8, zipSync } from 'fflate';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, readFile, cp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -691,6 +692,65 @@ test('reviews migration locally, cancels without writes, queues encrypted import
   await page.getByRole('button', { name: 'Reveal Password', exact: true }).click();
   await expect(page.getByText('PRIVATE-MIGRATED-PASSWORD', { exact: true })).toBeVisible();
   for (const body of writes) expect(body).not.toContain('PRIVATE-MIGRATED-PASSWORD');
+});
+
+test('imports a 1PUX export through local review', async ({ page }) => {
+  await page.goto('/');
+  await create(page);
+  const zip = zipSync({
+    'export.attributes': strToU8(JSON.stringify({ version: 3 })),
+    'export.data': strToU8(
+      JSON.stringify({
+        accounts: [
+          {
+            attrs: { uuid: 'acct-1' },
+            vaults: [
+              {
+                attrs: { uuid: 'vault-1', name: 'Personal' },
+                items: [
+                  {
+                    uuid: 'i1',
+                    overview: { title: 'PUX-E2E-ITEM', url: 'https://example.com/' },
+                    details: {
+                      loginFields: [
+                        { value: 'pux-e2e-user', designation: 'username' },
+                        { value: 'PUX-E2E-PASSWORD', designation: 'password' },
+                      ],
+                      sections: [
+                        {
+                          title: 'Security',
+                          fields: [
+                            { title: 'PIN', id: 'pin', value: { concealed: 'PUX-E2E-PIN' } },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    ),
+  });
+  await page.getByRole('button', { name: 'Account & security', exact: true }).click();
+  await page.getByRole('button', { name: 'Import or restore', exact: true }).click();
+  await page.getByLabel('Source format', { exact: true }).selectOption('1password-1pux');
+  await page.getByLabel('Import file', { exact: true }).setInputFiles({
+    name: 'export.1pux',
+    mimeType: 'application/zip',
+    buffer: Buffer.from(zip),
+  });
+  await page.getByRole('button', { name: 'Review import', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('1 items ready');
+  await page.getByRole('button', { name: 'Import items', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('1 items saved');
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.getByRole('button', { name: /PUX-E2E-ITEM/ }).click();
+  await expect(page.getByRole('heading', { name: 'PUX-E2E-ITEM', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Reveal Password', exact: true }).click();
+  await expect(page.getByText('PUX-E2E-PASSWORD', { exact: true })).toBeVisible();
 });
 
 test('retries an interrupted migration review without duplicate items', async ({ page }) => {

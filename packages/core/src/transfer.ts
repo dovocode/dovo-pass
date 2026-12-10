@@ -1,4 +1,5 @@
 import Papa from 'papaparse';
+import { unzipSync } from 'fflate';
 import { z } from 'zod';
 import {
   blobSchema,
@@ -27,11 +28,18 @@ import { isActiveItem } from './collections';
 
 export const MAX_IMPORT_BYTES = 64 * 1024 * 1024;
 export const MAX_IMPORT_ITEMS = 10_000;
-export const importFormats = ['dovo-backup', '1password-csv', 'proton-csv', 'browser-csv'] as const;
+export const importFormats = [
+  'dovo-backup',
+  '1password-csv',
+  '1password-1pux',
+  'proton-csv',
+  'browser-csv',
+] as const;
 export type ImportFormat = (typeof importFormats)[number];
 export const importFormatLabels: Record<ImportFormat, string> = {
   'dovo-backup': 'Dovo Pass encrypted backup',
   '1password-csv': '1Password CSV',
+  '1password-1pux': '1Password 1PUX',
   'proton-csv': 'Proton Pass CSV',
   'browser-csv': 'Browser CSV',
 };
@@ -232,7 +240,10 @@ const normalizeHeader = (value: string) =>
     .trim()
     .toLowerCase()
     .replace(/[\s_-]/g, '');
-function csv(value: string, format: Exclude<ImportFormat, 'dovo-backup'>): ImportPlan {
+function csv(
+  value: string,
+  format: Exclude<ImportFormat, 'dovo-backup' | '1password-1pux'>,
+): ImportPlan {
   const plan: ImportPlan = {
     format,
     entries: [],
@@ -373,11 +384,319 @@ function csv(value: string, format: Exclude<ImportFormat, 'dovo-backup'>): Impor
     );
   return plan;
 }
+type PuxFieldType = Item['fields'][number]['type'];
+const puxRecord = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+const puxString = (value: unknown): string => (typeof value === 'string' ? value : '');
+const puxArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+function puxDateValue(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const date = new Date(value * 1000);
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString().slice(0, 10);
+  }
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0, 10);
+  return undefined;
+}
+function puxFieldValue(
+  raw: unknown,
+): { value: string; type: PuxFieldType; totp?: string } | undefined {
+  if (typeof raw === 'string') return raw ? { value: raw, type: 'text' } : undefined;
+  if (typeof raw === 'number' || typeof raw === 'boolean')
+    return { value: String(raw), type: 'text' };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.totp === 'string' && value.totp)
+    return { value: value.totp, type: 'secret', totp: value.totp };
+  const typed: [string, PuxFieldType][] = [
+    ['concealed', 'secret'],
+    ['string', 'text'],
+    ['url', 'url'],
+    ['email', 'email'],
+    ['phone', 'text'],
+    ['menu', 'text'],
+    ['gender', 'text'],
+    ['reference', 'text'],
+  ];
+  for (const [key, type] of typed)
+    if (typeof value[key] === 'string' && value[key]) return { value: value[key] as string, type };
+  const date = puxDateValue(value.date);
+  if (date) return { value: date, type: 'date' };
+  if (typeof value.monthYear === 'string' && value.monthYear)
+    return { value: value.monthYear, type: 'text' };
+  if (value.monthYear && typeof value.monthYear === 'object') {
+    const monthYear = value.monthYear as Record<string, unknown>;
+    if (typeof monthYear.month === 'number' && typeof monthYear.year === 'number')
+      return {
+        value: `${monthYear.year}-${String(monthYear.month).padStart(2, '0')}`,
+        type: 'text',
+      };
+  }
+  const parts: string[] = [];
+  const collect = (entry: Record<string, unknown>, depth: number): void => {
+    if (depth > 3) return;
+    for (const [key, leaf] of Object.entries(entry)) {
+      if (typeof leaf === 'string' && leaf) parts.push(`${key}: ${leaf}`);
+      else if (typeof leaf === 'number' || typeof leaf === 'boolean')
+        parts.push(`${key}: ${String(leaf)}`);
+      else if (leaf && typeof leaf === 'object' && !Array.isArray(leaf))
+        collect(leaf as Record<string, unknown>, depth + 1);
+    }
+  };
+  collect(value, 0);
+  return parts.length ? { value: parts.join('\n'), type: 'secret' } : undefined;
+}
+function puxMime(name: string): string {
+  const extension = name.split('.').pop()?.toLowerCase() ?? '';
+  const types: Record<string, string> = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    pdf: 'application/pdf',
+    txt: 'text/plain',
+    md: 'text/markdown',
+    json: 'application/json',
+    csv: 'text/csv',
+    mp4: 'video/mp4',
+    mp3: 'audio/mpeg',
+    zip: 'application/zip',
+  };
+  return types[extension] ?? 'application/octet-stream';
+}
+function onePux(bytes: Uint8Array): ImportPlan {
+  const plan: ImportPlan = {
+    format: '1password-1pux',
+    entries: [],
+    warnings: [
+      '1PUX document attachments up to 5 MiB each are imported; larger files are skipped. Password history is appended to notes. Keep your original export until migration is verified.',
+    ],
+  };
+  let files: Record<string, Uint8Array>,
+    fileCount = 0,
+    skippedFiles = 0;
+  try {
+    files = unzipSync(bytes, {
+      filter(file) {
+        if (file.name === 'export.data') {
+          if (file.originalSize > MAX_IMPORT_BYTES) throw new Error('export.data is too large.');
+          return true;
+        }
+        if (file.name.startsWith('files/')) {
+          if (file.originalSize > 5 * 1024 * 1024) {
+            skippedFiles++;
+            return false;
+          }
+          if (++fileCount > 1000) throw new Error('The 1PUX file contains too many attachments.');
+          return true;
+        }
+        return false;
+      },
+    });
+  } catch {
+    throw new Error('This is not a valid 1PUX ZIP archive. No items were imported.');
+  }
+  const dataBytes = files['export.data'];
+  if (!dataBytes) throw new Error('This 1PUX file has no export.data. No items were imported.');
+  let json: unknown;
+  try {
+    json = JSON.parse(decodeImportFile(dataBytes));
+  } catch {
+    throw new Error('The 1PUX export.data is not valid JSON. No items were imported.');
+  }
+  let custom = false;
+  for (const account of puxArray(puxRecord(json).accounts)) {
+    for (const vault of puxArray(puxRecord(account).vaults)) {
+      for (const rawItem of puxArray(puxRecord(vault).items)) {
+        if (plan.entries.length >= MAX_IMPORT_ITEMS)
+          throw new Error('Import at most 10,000 items at a time.');
+        const item = puxRecord(rawItem),
+          overview = puxRecord(item.overview),
+          details = puxRecord(item.details),
+          fields: Item['fields'] = [],
+          usedIds = new Set<string>(),
+          seenText = new Set<string>();
+        let totp: Item['totp'],
+          hasLoginField = false;
+        const addField = (id: string, label: string, value: string, type: PuxFieldType): void => {
+          if (!value) return;
+          const textKey = `${label}\0${value}`;
+          if (seenText.has(textKey)) return;
+          seenText.add(textKey);
+          let candidate = id || 'field',
+            suffix = 2;
+          while (usedIds.has(candidate)) candidate = `${id || 'field'}-${suffix++}`;
+          usedIds.add(candidate);
+          fields.push({ id: candidate, label: label.slice(0, 100), type, value });
+        };
+        for (const rawField of puxArray(details.loginFields)) {
+          const loginField = puxRecord(rawField),
+            value = puxString(loginField.value);
+          if (!value) continue;
+          hasLoginField = true;
+          const designation = puxString(loginField.designation);
+          if (designation === 'username') addField('username', 'Username', value, 'email');
+          else if (designation === 'password') addField('password', 'Password', value, 'secret');
+          else {
+            const typeCode = puxString(loginField.fieldType) || puxString(loginField.type);
+            const type: PuxFieldType =
+              typeCode === 'P'
+                ? 'secret'
+                : typeCode === 'U'
+                  ? 'url'
+                  : typeCode === 'E'
+                    ? 'email'
+                    : typeCode === 'A'
+                      ? 'multiline'
+                      : 'text';
+            addField(
+              puxString(loginField.id) || puxString(loginField.name) || 'login-field',
+              puxString(loginField.name) || 'Login field',
+              value,
+              type,
+            );
+          }
+        }
+        const urls = [
+          ...(puxString(overview.url) ? [puxString(overview.url)] : []),
+          ...puxArray(overview.urls)
+            .map((entry) => puxString(puxRecord(entry).url))
+            .filter((url) => url && url !== puxString(overview.url)),
+        ];
+        urls.forEach((url, index) =>
+          addField(
+            index === 0 ? 'website' : `website-${index + 1}`,
+            index === 0 ? 'Website' : `Website ${index + 1}`,
+            url,
+            'url',
+          ),
+        );
+        let passportSection = false;
+        for (const rawSection of puxArray(details.sections)) {
+          const section = puxRecord(rawSection),
+            sectionTitle = puxString(section.title);
+          if (/passport/i.test(sectionTitle)) passportSection = true;
+          for (const rawField of puxArray(section.fields)) {
+            const sectionField = puxRecord(rawField),
+              title = puxString(sectionField.title) || sectionTitle || 'Field';
+            if (/passport/i.test(title)) passportSection = true;
+            const extracted = puxFieldValue(sectionField.value);
+            if (!extracted) continue;
+            const wantsTotp = extracted.totp !== undefined || /one-time|totp|otp/i.test(title);
+            if (wantsTotp && !totp) {
+              try {
+                totp = parseTotpSetup(extracted.value);
+                continue;
+              } catch {
+                custom = true;
+              }
+            }
+            if (extracted.totp) custom = true;
+            addField(
+              puxString(sectionField.id)
+                .replace(/[^A-Za-z0-9_-]/g, '-')
+                .slice(0, 100) || 'field',
+              title,
+              extracted.value,
+              extracted.type,
+            );
+          }
+        }
+        const documentAttributes = puxRecord(details.documentAttributes),
+          isDocument = Object.keys(documentAttributes).length > 0;
+        const notes = puxString(details.notesPlain);
+        const history = puxArray(details.passwordHistory)
+          .map((entry) => puxRecord(entry))
+          .filter((entry) => puxString(entry.value))
+          .map(
+            (entry) =>
+              `- ${puxString(entry.value)}${
+                typeof entry.time === 'number' && entry.time > 0
+                  ? ` (${new Date(entry.time * 1000).toISOString()})`
+                  : ''
+              }`,
+          );
+        const updatedAt =
+          typeof item.updatedAt === 'number' && item.updatedAt > 0
+            ? new Date(item.updatedAt * 1000).toISOString()
+            : new Date().toISOString();
+        const attachments: ImportEntry['attachments'] = [],
+          metas: Item['attachments'] = [];
+        if (isDocument) {
+          const documentId = puxString(documentAttributes.documentId),
+            fileName = puxString(documentAttributes.fileName),
+            entryName =
+              Object.keys(files).find(
+                (name) => documentId && name.startsWith(`files/${documentId}`),
+              ) ??
+              Object.keys(files).find(
+                (name) => name.startsWith('files/') && fileName && name.endsWith(fileName),
+              );
+          if (entryName) {
+            const fileBytes = files[entryName]!;
+            if (fileBytes.length <= 5 * 1024 * 1024) {
+              const id = uuid(),
+                name = fileName || entryName.split('___').slice(1).join('___') || 'attachment';
+              metas.push({ id, name, mime: puxMime(name), size: fileBytes.length });
+              attachments.push({ id, bytes: new Uint8Array(fileBytes) });
+            } else skippedFiles++;
+          }
+        }
+        const kind: Item['kind'] = isDocument
+          ? 'document'
+          : passportSection
+            ? 'passport'
+            : hasLoginField || urls.length
+              ? 'login'
+              : fields.length === 0
+                ? 'note'
+                : 'document';
+        const parsed = itemSchema.safeParse({
+          id: uuid(),
+          kind,
+          title: puxString(overview.title) || 'Imported item',
+          fields,
+          notes: history.length
+            ? `${notes}${notes ? '\n\n' : ''}Previous passwords (imported):\n${history.join('\n')}`
+            : notes,
+          attachments: metas,
+          favorite: typeof item.favIndex === 'number' ? item.favIndex > 0 : false,
+          tags: puxArray(overview.tags).filter((tag): tag is string => typeof tag === 'string'),
+          ...(puxString(item.state) === 'archived' ? { archivedAt: updatedAt } : {}),
+          updatedAt,
+          ...(totp ? { totp } : {}),
+        });
+        if (!parsed.success)
+          throw new Error(
+            `1PUX item ${plan.entries.length + 1} exceeds supported limits. No items were imported.`,
+          );
+        plan.entries.push({ item: parsed.data, attachments });
+      }
+    }
+  }
+  if (!plan.entries.length)
+    throw new Error('The 1PUX file contains no items. No items were imported.');
+  if (skippedFiles)
+    plan.warnings.push(`${skippedFiles} 1PUX attachment(s) exceeded 5 MiB and were skipped.`);
+  if (custom)
+    plan.warnings.push(
+      'Unsupported 1PUX field values were preserved as secret text fields; their original behavior is not applied.',
+    );
+  return plan;
+}
 export async function prepareImport(
   format: ImportFormat,
-  value: string,
+  value: string | Uint8Array,
   credentials?: { password: string; secretKey: string },
 ): Promise<ImportPlan> {
+  if (format === '1password-1pux') {
+    if (!(value instanceof Uint8Array)) throw new Error('Select the 1PUX ZIP file to import.');
+    if (value.length > MAX_IMPORT_BYTES) throw new Error('Import files must be at most 64 MiB.');
+    return onePux(value);
+  }
+  if (typeof value !== 'string') throw new Error('This import format expects a text file.');
   validateImportSize(value);
   if (format === 'dovo-backup') {
     if (!credentials) throw new Error('Enter the original backup account password and Secret Key.');
