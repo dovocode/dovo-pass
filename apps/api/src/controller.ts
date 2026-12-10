@@ -24,6 +24,7 @@ import {
   registrationSchema,
   challengeSchema,
   itemSaveSchema,
+  recordSchema,
   blobSchema,
   createVaultSchema,
   shareSchema,
@@ -469,13 +470,23 @@ export class ApiController {
         throw new ConflictException(
           'This item changed elsewhere. Your draft has been preserved; sync before saving.',
         );
-      if (old)
+      if (old) {
+        await db.query(
+          'INSERT INTO record_history(record_id,revision,value)VALUES($1,$2,$3) ON CONFLICT(record_id,revision)DO NOTHING',
+          [itemId, old.revision, old.value],
+        );
         await db.query('UPDATE records SET revision=$2,value=$3 WHERE id=$1', [
           itemId,
           r.revision,
           r,
         ]);
-      else
+        await db.query(
+          `DELETE FROM record_history WHERE record_id=$1 AND revision NOT IN (
+             SELECT revision FROM record_history WHERE record_id=$1 ORDER BY revision DESC LIMIT 50
+           )`,
+          [itemId],
+        );
+      } else
         await db.query('INSERT INTO records(id,vault_id,revision,value)VALUES($1,$2,$3,$4)', [
           itemId,
           vaultId,
@@ -509,6 +520,33 @@ export class ApiController {
       await this.store.audit(db, user, vaultId, old ? 'item.update' : 'item.create', itemId);
     });
     return r;
+  }
+  @Get('vaults/:vaultId/items/:itemId/history') async history(
+    @Req() request: Request,
+    @Param('vaultId') v: string,
+    @Param('itemId') i: string,
+  ) {
+    const user = await this.user(request),
+      vaultId = id.parse(v),
+      itemId = id.parse(i);
+    await this.store.membership(vaultId, user);
+    const exists = await rows(
+      this.store.pool,
+      'SELECT id FROM records WHERE id=$1 AND vault_id=$2',
+      [itemId, vaultId],
+    );
+    if (!exists.length) throw new NotFoundException('Item not found.');
+    const result = await rows<{ value: unknown; superseded_at: Date }>(
+      this.store.pool,
+      'SELECT value,superseded_at FROM record_history WHERE record_id=$1 ORDER BY revision DESC LIMIT 50',
+      [itemId],
+    );
+    return {
+      history: result.map((row) => ({
+        record: recordSchema.parse(row.value),
+        supersededAt: new Date(row.superseded_at).toISOString(),
+      })),
+    };
   }
   @Delete('vaults/:vaultId/items/:itemId/:revision') async removeItem(
     @Req() request: Request,
@@ -695,6 +733,11 @@ export class ApiController {
           e.recipientId,
           e,
         ]);
+      // History is encrypted to the old vault epoch; rotation makes it unreadable.
+      await db.query(
+        'DELETE FROM record_history WHERE record_id IN (SELECT id FROM records WHERE vault_id=$1)',
+        [vaultId],
+      );
       for (const r of input.records)
         await db.query('UPDATE records SET revision=$2,value=$3 WHERE id=$1', [
           r.id,

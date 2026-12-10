@@ -203,6 +203,29 @@ test('recovers a locked-out account with the Recovery Key and rejects a wrong ke
   await expect(page.getByText('RECOVERY-NOTE', { exact: true })).toBeVisible();
 });
 
+test('restores an earlier item revision from encrypted history', async ({ page }) => {
+  await page.goto('/');
+  await create(page);
+  await page.getByRole('button', { name: 'New item', exact: true }).click();
+  await page.getByLabel('Item type').selectOption('note');
+  await page.getByLabel('Title', { exact: true }).fill('History e2e note');
+  await page.getByRole('textbox', { name: 'Secure note', exact: true }).fill('VERSION-ONE');
+  await page.getByRole('button', { name: 'Save securely', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'History e2e note', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Edit item', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Secure note', exact: true }).fill('VERSION-TWO');
+  await page.getByRole('button', { name: 'Save securely', exact: true }).click();
+  await expect(page.getByText('VERSION-TWO', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Item history', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Item history', exact: true });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText('VERSION-ONE', { exact: true })).toBeVisible();
+  page.once('dialog', (confirmation) => void confirmation.accept());
+  await dialog.getByRole('button', { name: 'Restore this revision', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('VERSION-ONE', { exact: true })).toBeVisible();
+});
+
 test('manages encrypted session names, ends individual and other sessions and permits explicit sign-in again', async ({
   page,
   browser,

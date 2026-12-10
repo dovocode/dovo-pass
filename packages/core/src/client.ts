@@ -26,6 +26,7 @@ import {
   grantSchema,
   itemSchema,
   itemSaveSchema,
+  itemHistorySchema,
   credentialChangeSchema,
   sessionsSchema,
   type CredentialChange,
@@ -100,6 +101,11 @@ type Pending = z.infer<typeof pendingSchema>;
 export interface AttachmentInput {
   id: string;
   bytes: Uint8Array;
+}
+export interface ItemHistoryEntry {
+  revision: number;
+  supersededAt: string;
+  item: Item;
 }
 export interface SessionView {
   id: string;
@@ -894,6 +900,46 @@ export class VaultClient {
       { ...item, trashedAt: undefined, updatedAt: new Date().toISOString() },
       [],
       item,
+    );
+  }
+  async itemHistory(vaultId: string, itemId: string): Promise<ItemHistoryEntry[]> {
+    const vault = this.vault(vaultId);
+    await this.ensureSession();
+    const result = await this.request(
+      `/vaults/${vaultId}/items/${itemId}/history`,
+      itemHistorySchema,
+    );
+    const key = this.keys.get(vaultId)!;
+    const entries: ItemHistoryEntry[] = [];
+    for (const { record, supersededAt } of result.history) {
+      if (record.epoch !== vault.epoch) continue;
+      const author = vault.members.find((m) => m.user.id === record.authorId);
+      if (!author) continue;
+      entries.push({
+        revision: record.revision,
+        supersededAt,
+        item: decryptItem(record, key, author.user),
+      });
+    }
+    return entries;
+  }
+  async restoreItemRevision(vaultId: string, itemId: string, revision: number): Promise<void> {
+    const current = this.item(vaultId, itemId);
+    if (!current) throw new Error('Item not found.');
+    await this.ensureSession();
+    if (!this.online) throw new Error('Go online and sync before restoring an earlier revision.');
+    const entry = (await this.itemHistory(vaultId, itemId)).find((e) => e.revision === revision);
+    if (!entry) throw new Error('That revision is no longer available.');
+    const stillAttached = new Set(current.attachments.map((a) => a.id));
+    await this.saveItem(
+      vaultId,
+      {
+        ...entry.item,
+        attachments: entry.item.attachments.filter((a) => stillAttached.has(a.id)),
+        updatedAt: new Date().toISOString(),
+      },
+      [],
+      current,
     );
   }
   async permanentlyDeleteItem(vaultId: string, itemId: string): Promise<void> {

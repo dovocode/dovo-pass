@@ -52,6 +52,7 @@ import {
   type ImportFormat,
   type ImportPlan,
   type Item,
+  type ItemHistoryEntry,
   type ViewVault,
   type AttachmentInput,
   type AgentConfiguration,
@@ -842,6 +843,11 @@ function VaultApp() {
             void act(async () => {
               await client.permanentlyDeleteItem(selected.vaultId, selected.item.id);
               setSelected(null);
+            })
+          }
+          onHistoryRestored={() =>
+            void act(async () => {
+              update();
             })
           }
         />
@@ -1663,6 +1669,7 @@ function ItemSheet({
   onArchive,
   onRestore,
   onPermanentDelete,
+  onHistoryRestored,
   busy,
   actionError,
 }: {
@@ -1677,12 +1684,39 @@ function ItemSheet({
   onArchive: () => void;
   onRestore: () => void;
   onPermanentDelete: () => void;
+  onHistoryRestored: () => void;
   busy: boolean;
   actionError: string;
 }) {
   const [revealed, setRevealed] = useState<string[]>([]),
-    [error, setError] = useState('');
+    [error, setError] = useState(''),
+    [history, setHistory] = useState<ItemHistoryEntry[]>(),
+    [historyBusy, setHistoryBusy] = useState(false);
   const item = selected.item;
+  async function loadHistory() {
+    setHistoryBusy(true);
+    setError('');
+    try {
+      setHistory(await client.itemHistory(selected.vaultId, item.id));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+  async function restoreRevision(entry: ItemHistoryEntry) {
+    setHistoryBusy(true);
+    setError('');
+    try {
+      await client.restoreItemRevision(selected.vaultId, item.id, entry.revision);
+      setHistory(undefined);
+      onHistoryRestored();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
   return (
     <Sheet title={item.title} onClose={onClose}>
       <Text style={s.eyebrow}>{templates[item.kind].label.toUpperCase()}</Text>
@@ -1768,6 +1802,43 @@ function ItemSheet({
       <Button secondary onPress={onShare}>
         Vault sharing
       </Button>
+      <Button secondary disabled={historyBusy} onPress={() => void loadHistory()}>
+        Item history
+      </Button>
+      {history && history.length === 0 && <Text style={s.muted}>No earlier revisions.</Text>}
+      {history?.map((entry) => (
+        <View key={entry.revision} style={s.card}>
+          <Text style={s.cardTitle}>
+            Revision {entry.revision} · superseded {new Date(entry.supersededAt).toLocaleString()}
+          </Text>
+          {entry.item.fields
+            .filter((f) => f.value)
+            .map((f) => (
+              <Text key={f.id} style={s.muted}>
+                {f.label}: {f.value}
+              </Text>
+            ))}
+          {!!entry.item.notes && <Text style={s.muted}>{entry.item.notes}</Text>}
+          {writable && !item.trashedAt && (
+            <Button
+              secondary
+              disabled={historyBusy}
+              onPress={() =>
+                Alert.alert(
+                  'Restore this revision?',
+                  'The current version stays in history. Attachments deleted since then will not come back.',
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    { text: 'Restore', onPress: () => void restoreRevision(entry) },
+                  ],
+                )
+              }
+            >
+              Restore this revision
+            </Button>
+          )}
+        </View>
+      ))}
       {writable && isActiveItem(item) && (
         <Button secondary disabled={busy} onPress={onAgent}>
           Grant agent access

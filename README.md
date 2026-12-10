@@ -24,6 +24,7 @@ The shared web, desktop and Chrome vault uses a compact sidebar, item list and d
 
 - Logins with generated passwords, secure notes, passports and custom documents with typed custom fields.
 - Encrypted tags with local filtering, favorites, Archive and Trash on every vault client. Restoring from Trash preserves any prior archive state. Permanent deletion requires an explicit confirmation and online sync; there is no automatic purge.
+- Encrypted item history: the server keeps up to the 50 most recent superseded revisions of each item. Open **Item history** on an item to inspect an earlier version (including old passwords) or restore it as a new current revision. Attachments deleted since that revision are not restored. History is cleared when vault keys rotate and is permanently deleted with the item.
 - TOTP setup keys or `otpauth://totp` URIs, live codes and copying on every client (SHA1/256/512, 6/8 digits).
 - Website passkeys through Chrome and native mobile provider implementations, encrypted and synchronized with vault records. Each operation requires fresh authentication and explicit approval. Android 14+ supports system creation/sign-in; iOS supports sign-in from 17 and creation from 18. The native providers still need device verification, and the new iOS code has not yet been Xcode-built; see the verification record.
 - Encrypted attachments, up to **5 MiB each and 20 per item**. File names and media types are encrypted with the record.

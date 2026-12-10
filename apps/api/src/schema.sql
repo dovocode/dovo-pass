@@ -32,6 +32,13 @@ CREATE TABLE IF NOT EXISTS records (
   revision integer NOT NULL, value jsonb NOT NULL
 );
 CREATE INDEX IF NOT EXISTS records_by_vault ON records(vault_id);
+CREATE TABLE IF NOT EXISTS record_history (
+  record_id uuid NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+  revision integer NOT NULL, value jsonb NOT NULL,
+  superseded_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(record_id, revision)
+);
+CREATE INDEX IF NOT EXISTS record_history_by_record ON record_history(record_id, revision DESC);
 CREATE TABLE IF NOT EXISTS blobs (
   id uuid PRIMARY KEY, item_id uuid NOT NULL REFERENCES records(id) ON DELETE CASCADE,
   value jsonb NOT NULL

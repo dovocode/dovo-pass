@@ -23,6 +23,7 @@ import {
   Download,
   Archive,
   RotateCcw,
+  History,
   Tags,
   Settings2,
   Terminal,
@@ -63,6 +64,7 @@ import {
   type ImportFormat,
   type ImportPlan,
   type Item,
+  type ItemHistoryEntry,
   type ViewVault,
   type AttachmentInput,
   type PublicIdentity,
@@ -212,6 +214,99 @@ function DeviceUnlockSettings({ client }: { client: VaultClient }) {
         </p>
       )}
     </div>
+  );
+}
+function ItemHistoryModal({
+  client,
+  vaultId,
+  itemId,
+  canRestore,
+  onClose,
+  onRestored,
+}: {
+  client: VaultClient;
+  vaultId: string;
+  itemId: string;
+  canRestore: boolean;
+  onClose: () => void;
+  onRestored: () => void;
+}) {
+  const [entries, setEntries] = useState<ItemHistoryEntry[]>(),
+    [error, setError] = useState(''),
+    [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    client
+      .itemHistory(vaultId, itemId)
+      .then((loaded) => {
+        if (live) setEntries(loaded);
+      })
+      .catch((e) => {
+        if (live) setError(errorMessage(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [client, vaultId, itemId]);
+  async function restore(entry: ItemHistoryEntry) {
+    if (
+      !window.confirm(
+        `Restore revision ${entry.revision} as the current version? The current version stays in history. Attachments deleted since then will not come back.`,
+      )
+    )
+      return;
+    setBusy(true);
+    setError('');
+    try {
+      await client.restoreItemRevision(vaultId, itemId, entry.revision);
+      onRestored();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title="Item history" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          Earlier encrypted revisions are kept by the server (up to 50 per item). Restoring saves
+          that revision as a new current revision. History is cleared when vault keys rotate, and
+          permanently deleting the item deletes its history.
+        </p>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {!entries && !error && <p role="status">Loading history…</p>}
+        {entries && entries.length === 0 && <p role="status">No earlier revisions.</p>}
+        {entries?.map((entry) => (
+          <div className="health-result" key={entry.revision}>
+            <strong>
+              Revision {entry.revision} · superseded {new Date(entry.supersededAt).toLocaleString()}
+            </strong>
+            <small>{entry.item.title}</small>
+            {entry.item.fields.map((field) => (
+              <label key={field.id}>
+                {field.label}
+                <input readOnly value={field.value} className="mono" />
+              </label>
+            ))}
+            {entry.item.notes && <p className="muted">{entry.item.notes}</p>}
+            {canRestore && (
+              <button
+                className="button secondary small"
+                disabled={busy}
+                onClick={() => void restore(entry)}
+              >
+                <RotateCcw size={14} /> Restore this revision
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    </Modal>
   );
 }
 function Auth({
@@ -550,6 +645,7 @@ export function App({
     [search, setSearch] = useState(''),
     [selection, setSelection] = useState<Selection | null>(null),
     [editor, setEditor] = useState<{ vaultId: string; item: Item } | null>(null),
+    [historyItem, setHistoryItem] = useState<{ vaultId: string; itemId: string } | null>(null),
     [modal, setModal] = useState<
       | 'create-vault'
       | 'share'
@@ -587,6 +683,7 @@ export function App({
     setVaults([]);
     setSelection(null);
     setEditor(null);
+    setHistoryItem(null);
     setModal(null);
     setSidebar(false);
     setRevealed([]);
@@ -1344,6 +1441,15 @@ export function App({
                       year: 'numeric',
                     })}
                   </div>
+                  <button
+                    className="button secondary small"
+                    disabled={busy}
+                    onClick={() =>
+                      setHistoryItem({ vaultId: selected.vault.id, itemId: selected.item.id })
+                    }
+                  >
+                    <History size={14} /> Item history
+                  </button>
                   {selected.vault.role !== 'viewer' && (
                     <div className="item-lifecycle">
                       {selected.item.trashedAt ? (
@@ -1475,6 +1581,20 @@ export function App({
           </section>
         </div>
       </main>
+      {historyItem && (
+        <ItemHistoryModal
+          client={client}
+          vaultId={historyItem.vaultId}
+          itemId={historyItem.itemId}
+          canRestore={vaults.find((v) => v.id === historyItem.vaultId)?.role !== 'viewer'}
+          onClose={() => setHistoryItem(null)}
+          onRestored={() => {
+            refresh();
+            setHistoryItem(null);
+            setNotice('Earlier revision restored as the current version.');
+          }}
+        />
+      )}
       {editor && (
         <Editor
           key={editor.item.id}

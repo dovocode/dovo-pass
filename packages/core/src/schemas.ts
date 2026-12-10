@@ -172,6 +172,13 @@ export const recordSchema = z
   })
   .strict();
 export type EncryptedRecord = z.infer<typeof recordSchema>;
+export const itemHistorySchema = z
+  .object({
+    history: z
+      .array(z.object({ record: recordSchema, supersededAt: z.iso.datetime() }).strict())
+      .max(50),
+  })
+  .strict();
 export const blobSchema = z.object({ id, itemId: id, payload: cipherSchema }).strict();
 export type EncryptedBlob = z.infer<typeof blobSchema>;
 export const itemSaveSchema = z
