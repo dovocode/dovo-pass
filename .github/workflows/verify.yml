@@ -1,0 +1,129 @@
+name: Verify
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  core-and-browser:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: dovo
+          POSTGRES_PASSWORD: dovo_dev_only
+          POSTGRES_DB: dovo_pass
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U dovo -d dovo_pass"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - run: pnpm --filter @dovo/passkeys build
+      - run: cargo fmt --manifest-path packages/passkeys/Cargo.toml --check
+      - run: pnpm format:check
+      - run: pnpm typecheck
+      - run: pnpm --filter @dovo/web --filter @dovo/extension --filter @dovo/agent --filter @dovo/mobile build
+      - run: node apps/agent/dist/main.js --help
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: API integration and browser tests
+        run: |
+          pnpm --filter @dovo/api start > /tmp/dovo-pass-api.log 2>&1 &
+          api_pid=$!
+          trap 'kill "$api_pid"' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://localhost:3001/health; then break; fi
+            sleep 1
+          done
+          curl --fail http://localhost:3001/health
+          pnpm test:integration
+          pnpm test:e2e
+        env:
+          DOVO_REUSE_API: '1'
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: |
+            test-results
+            playwright-report
+  android:
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: development
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'ndk;27.1.12297006'
+      - run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @dovo/mobile exec expo prebuild --platform android --no-install
+      - run: ./gradlew :app:assembleDebug -PreactNativeArchitectures=arm64-v8a --max-workers=2
+        working-directory: apps/mobile/android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          path: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @dovo/desktop exec tauri build --debug --no-bundle
+  ios-simulator:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @dovo/mobile exec expo prebuild --platform ios --no-install
+      - run: pod install
+        working-directory: apps/mobile/ios
+      - run: xcodebuild -workspace DovoPass.xcworkspace -scheme DovoPass -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+        working-directory: apps/mobile/ios

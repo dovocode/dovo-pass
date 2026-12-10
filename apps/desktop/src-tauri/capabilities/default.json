@@ -1,0 +1,28 @@
+{
+  "identifier": "default",
+  "description": "Local vault window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-save",
+    "fs:allow-write-file",
+    "clipboard-manager:allow-write-text",
+    "biometry:allow-status",
+    {
+      "identifier": "biometry:allow-has-data",
+      "allow": [{ "domain": "com.dovocode.pass.unlock", "name": "identity-v1" }]
+    },
+    {
+      "identifier": "biometry:allow-get-data",
+      "allow": [{ "domain": "com.dovocode.pass.unlock", "name": "identity-v1" }]
+    },
+    {
+      "identifier": "biometry:allow-set-data",
+      "allow": [{ "domain": "com.dovocode.pass.unlock", "name": "identity-v1" }]
+    },
+    {
+      "identifier": "biometry:allow-remove-data",
+      "allow": [{ "domain": "com.dovocode.pass.unlock", "name": "identity-v1" }]
+    }
+  ]
+}

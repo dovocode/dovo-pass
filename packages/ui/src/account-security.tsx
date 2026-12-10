@@ -1,0 +1,386 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  generateSecretKey,
+  type CredentialChange,
+  type SessionView,
+  type VaultClient,
+} from '@dovo/core';
+import { Modal } from './modal';
+
+const message = (error: unknown) =>
+  error instanceof Error ? error.message : 'Something went wrong.';
+export function CredentialSettings({
+  client,
+  onClose,
+  onChanged,
+  save,
+}: {
+  client: VaultClient;
+  onClose: () => void;
+  onChanged: () => void;
+  save: (name: string, contents: string) => Promise<boolean>;
+}) {
+  const [currentPassword, setCurrentPassword] = useState(''),
+    [currentSecret, setCurrentSecret] = useState(''),
+    [newPassword, setNewPassword] = useState(''),
+    [confirmation, setConfirmation] = useState(''),
+    [regenerate, setRegenerate] = useState(false),
+    [saved, setSaved] = useState(false),
+    [prepared, setPrepared] = useState<{ change: CredentialChange; secret: string }>(),
+    [busy, setBusy] = useState(false),
+    [attempted, setAttempted] = useState(false),
+    [done, setDone] = useState(false),
+    [error, setError] = useState('');
+  const lifecycle = useRef(0);
+  useEffect(
+    () => () => {
+      lifecycle.current++;
+    },
+    [],
+  );
+  async function prepare(event: FormEvent) {
+    event.preventDefault();
+    const generation = lifecycle.current;
+    setError('');
+    if (newPassword !== confirmation) {
+      setError('The new passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const secret = regenerate ? generateSecretKey() : currentSecret.trim();
+      const change = await client.prepareCredentialChange(
+        currentPassword,
+        currentSecret,
+        newPassword,
+        secret,
+      );
+      if (generation !== lifecycle.current || !client.unlocked) return;
+      setPrepared({ change, secret });
+      setCurrentPassword('');
+      setCurrentSecret('');
+      setNewPassword('');
+      setConfirmation('');
+    } catch (error) {
+      if (generation === lifecycle.current) setError(message(error));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  async function commit() {
+    if (!prepared || !saved) return;
+    const generation = lifecycle.current;
+    setBusy(true);
+    setError('');
+    setAttempted(true);
+    try {
+      await client.commitCredentialChange(prepared.change);
+      if (generation !== lifecycle.current || !client.unlocked) return;
+      setDone(true);
+      setPrepared(undefined);
+      onChanged();
+    } catch (error) {
+      if (generation === lifecycle.current) setError(message(error));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  return (
+    <Modal title="Change account credentials" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          Changes require your current master password and Secret Key. Vault contents and sharing
+          identities are preserved. Other server sessions will end.
+        </p>
+        <p className="muted">
+          Protected device unlock, system credential copies and older backups can still work. This
+          does not remove a lost device’s keys. Keep both Emergency Kits until the change is
+          confirmed.
+        </p>
+        {done ? (
+          <div role="status">
+            <p>Account credentials updated.</p>
+            <p className="muted">
+              Use your new credentials for password sign-in. Trusted device unlock stays enabled.
+            </p>
+            <button className="button full" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        ) : prepared ? (
+          <>
+            <p role="status">
+              Ready to apply credential revision {prepared.change.profile.credentialRevision}.
+            </p>
+            <p className="muted">
+              {regenerate
+                ? 'Your personal Secret Key will change.'
+                : 'Your personal Secret Key stays the same.'}{' '}
+              Your master password is never included in the kit.
+            </p>
+            <button
+              className="button secondary full"
+              disabled={busy}
+              onClick={() => {
+                setError('');
+                void save(
+                  'Dovo Pass Updated Emergency Kit.txt',
+                  `DOVO PASS — EMERGENCY KIT\n\nServer: ${client.apiUrl}\nEmail: ${client.profile.email}\nCredential revision: ${prepared.change.profile.credentialRevision}\nSecret Key: ${prepared.secret}\n\nYour new master password is also required. Keep both kits until Dovo Pass confirms the change. Older backups may still require older credentials.\n`,
+                ).catch((error: unknown) => setError(message(error)));
+              }}
+            >
+              Download updated Emergency Kit
+            </button>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={saved}
+                onChange={(event) => setSaved(event.target.checked)}
+                disabled={busy}
+              />
+              I saved the updated Secret Key and remember the new master password.
+            </label>
+            <button className="button full" onClick={() => void commit()} disabled={busy || !saved}>
+              {busy
+                ? 'Applying…'
+                : attempted
+                  ? 'Retry credential change'
+                  : 'Apply credential change'}
+            </button>
+          </>
+        ) : (
+          <form onSubmit={(event) => void prepare(event)}>
+            <label>
+              Current master password
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={currentPassword}
+                onChange={(event) => setCurrentPassword(event.target.value)}
+                disabled={busy}
+              />
+            </label>
+            <label>
+              Current Secret Key
+              <input
+                type="password"
+                autoComplete="off"
+                required
+                value={currentSecret}
+                onChange={(event) => setCurrentSecret(event.target.value)}
+                disabled={busy}
+              />
+            </label>
+            <label>
+              New master password
+              <input
+                type="password"
+                autoComplete="new-password"
+                required
+                minLength={12}
+                maxLength={1024}
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+                disabled={busy}
+              />
+            </label>
+            <label>
+              Confirm new master password
+              <input
+                type="password"
+                autoComplete="new-password"
+                required
+                minLength={12}
+                maxLength={1024}
+                value={confirmation}
+                onChange={(event) => setConfirmation(event.target.value)}
+                disabled={busy}
+              />
+            </label>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={regenerate}
+                onChange={(event) => setRegenerate(event.target.checked)}
+                disabled={busy}
+              />
+              Regenerate my personal Secret Key too
+            </label>
+            <button className="button full" type="submit" disabled={busy}>
+              {busy ? 'Preparing…' : 'Review credential change'}
+            </button>
+          </form>
+        )}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+export function SessionSettings({ client, onClose }: { client: VaultClient; onClose: () => void }) {
+  const [state, setState] = useState<{ sessions: SessionView[]; total: number }>(),
+    [name, setName] = useState(''),
+    [busy, setBusy] = useState(true),
+    [error, setError] = useState(''),
+    [notice, setNotice] = useState('');
+  const lifecycle = useRef(0);
+  async function load(generation: number) {
+    const result = await client.sessions();
+    if (generation !== lifecycle.current || !client.unlocked) return;
+    setState(result);
+    setName(result.sessions.find((session) => session.current)?.name ?? '');
+  }
+  useEffect(() => {
+    const generation = lifecycle.current;
+    void load(generation)
+      .catch((error: unknown) => {
+        if (generation === lifecycle.current) setError(message(error));
+      })
+      .finally(() => {
+        if (generation === lifecycle.current) setBusy(false);
+      });
+    return () => {
+      lifecycle.current++;
+    };
+  }, [client]);
+  async function act(action: () => Promise<void>, notice: string) {
+    const generation = lifecycle.current;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await action();
+      await load(generation);
+      if (generation === lifecycle.current) setNotice(notice);
+    } catch (error) {
+      if (generation === lifecycle.current) setError(message(error));
+    } finally {
+      if (generation === lifecycle.current) setBusy(false);
+    }
+  }
+  const current = state?.sessions.find((session) => session.current);
+  return (
+    <Modal title="Active server sessions" onClose={onClose} canClose={!busy}>
+      <div className="modal-body">
+        <p className="muted">
+          Session names are encrypted. Ending a session blocks its next server request. It cannot
+          erase cached secrets or stop a trusted device key from signing in again after an explicit
+          unlock.
+        </p>
+        <p className="muted">
+          These are server sessions, not a device inventory. System providers may create short-lived
+          unlabeled sessions. Offline devices and protected unlock keys are not listed here.
+        </p>
+        <p role="status">
+          {busy
+            ? 'Updating sessions…'
+            : state
+              ? `${state.total} active server sessions`
+              : 'Sessions unavailable.'}
+        </p>
+        {state && state.total > state.sessions.length && (
+          <p className="muted">
+            Showing the latest {state.sessions.length} sessions. End all other sessions applies to
+            the full list.
+          </p>
+        )}
+        {current && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void act(
+                () => client.renameSession(current.id, name),
+                'Session name saved encrypted.',
+              );
+            }}
+          >
+            <label>
+              Name this session
+              <input
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                maxLength={100}
+                required
+                disabled={busy}
+              />
+            </label>
+            <button className="button secondary full" disabled={busy || !name.trim()}>
+              Save session name
+            </button>
+          </form>
+        )}
+        <div className="health-results">
+          {state?.sessions.map((session) => (
+            <div className="health-result" key={session.id}>
+              <strong>
+                {session.name}
+                {session.current ? ' · This session' : ''}
+              </strong>
+              <small>
+                Started:{' '}
+                {session.createdAt
+                  ? new Date(session.createdAt).toLocaleString()
+                  : 'Unknown (legacy session)'}
+              </small>
+              <small>
+                Last used:{' '}
+                {session.lastUsedAt ? new Date(session.lastUsedAt).toLocaleString() : 'Unknown'}
+              </small>
+              <small>Expires: {new Date(session.expiresAt).toLocaleString()}</small>
+              {!session.current && (
+                <button
+                  className="button secondary small"
+                  disabled={busy}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        `End server session “${session.name}”? Cached secrets and trusted device keys will remain.`,
+                      )
+                    )
+                      void act(() => client.revokeSession(session.id), 'Server session ended.');
+                  }}
+                >
+                  End session
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+        <button
+          className="button secondary full"
+          disabled={busy}
+          onClick={() => {
+            if (
+              window.confirm(
+                'End all other server sessions? Cached secrets and trusted device keys will remain.',
+              )
+            )
+              void act(async () => {
+                await client.revokeOtherSessions();
+              }, 'Other server sessions ended.');
+          }}
+        >
+          End all other server sessions
+        </button>
+        <button
+          className="button secondary full"
+          disabled={busy}
+          onClick={() => void act(async () => {}, 'Session list refreshed.')}
+        >
+          Refresh sessions
+        </button>
+        {notice && <p role="status">{notice}</p>}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}

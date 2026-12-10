@@ -1,0 +1,7 @@
+pnpm-lock.yaml
+node_modules
+dist
+target
+apps/mobile/android
+apps/mobile/ios
+packages/passkeys/generated

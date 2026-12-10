@@ -1,0 +1,19 @@
+{
+  "name": "@dovo/passkeys",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./protocol": "./src/protocol.ts"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:native-test": "cargo build --locked --features native-test-cli --bin dovo-pass-native-test"
+  },
+  "dependencies": {
+    "@dovo/core": "workspace:*",
+    "zod": "^4.1.12"
+  }
+}

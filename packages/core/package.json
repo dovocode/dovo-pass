@@ -1,0 +1,28 @@
+{
+  "name": "@dovo/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./crypto": "./src/crypto.ts",
+    "./schemas": "./src/schemas.ts",
+    "./health": "./src/health.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@zxcvbn-ts/core": "4.2.0",
+    "@zxcvbn-ts/language-common": "4.1.3",
+    "@zxcvbn-ts/language-en": "4.1.1",
+    "libsodium-wrappers-sumo": "0.7.15",
+    "otpauth": "9.5.2",
+    "papaparse": "5.7.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/libsodium-wrappers-sumo": "^0.7.8",
+    "@types/papaparse": "5.3.16"
+  }
+}

@@ -1,0 +1,30 @@
+packages:
+  - apps/*
+  - packages/*
+allowBuilds:
+  '@nestjs/core': true
+  esbuild: true
+  unrs-resolver: true
+  react-native-libsodium: true
+patchedDependencies:
+  '@bacons/apple-targets@5.0.0': patches/@bacons__apple-targets@5.0.0.patch
+overrides:
+  '@xmldom/xmldom@>=0.7.0 <0.8.15': '0.8.15'
+  'postcss@>=8.0.0 <8.5.23': '8.5.23'
+  'xcode>uuid': '11.1.1'
+  '@bacons/xcode>uuid': '11.1.1'
+  # Expo 54 pins 0.83.3; keep Metro's family on the patched, compatible release.
+  'metro@0.83.3': '0.83.8'
+  'metro-babel-transformer@0.83.3': '0.83.8'
+  'metro-cache@0.83.3': '0.83.8'
+  'metro-cache-key@0.83.3': '0.83.8'
+  'metro-config@0.83.3': '0.83.8'
+  'metro-core@0.83.3': '0.83.8'
+  'metro-file-map@0.83.3': '0.83.8'
+  'metro-minify-terser@0.83.3': '0.83.8'
+  'metro-resolver@0.83.3': '0.83.8'
+  'metro-runtime@0.83.3': '0.83.8'
+  'metro-source-map@0.83.3': '0.83.8'
+  'metro-symbolicate@0.83.3': '0.83.8'
+  'metro-transform-plugins@0.83.3': '0.83.8'
+  'metro-transform-worker@0.83.3': '0.83.8'

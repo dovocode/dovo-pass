@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "types": ["react", "react-native"], "moduleSuffixes": [".native", ""] },
+  "include": ["src", "App.tsx", "index.ts"]
+}

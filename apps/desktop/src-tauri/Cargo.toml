@@ -1,0 +1,15 @@
+[package]
+name = "dovo-pass"
+version = "0.1.0"
+description = "Dovo Pass desktop vault"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-biometry = "=0.3.0-rc.3"

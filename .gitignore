@@ -1,0 +1,16 @@
+node_modules/
+dist/
+target/
+apps/desktop/src-tauri/gen/
+.expo/
+.env
+.env.*
+!.env.example
+coverage/
+test-results/
+playwright-report/
+apps/mobile/android/
+apps/mobile/ios/
+*.log
+.DS_Store
+packages/passkeys/generated/
