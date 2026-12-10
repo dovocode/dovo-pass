@@ -43,6 +43,7 @@ import {
   ready,
   createAccount,
   unlockAccount,
+  unlockAccountWithRecoveryKey,
   restoreIdentity,
   encode,
   signValue,
@@ -243,6 +244,7 @@ export class VaultClient {
     currentSecretKey: string,
     newPassword: string,
     newSecretKey = currentSecretKey,
+    recoveryKey?: string,
   ): Promise<CredentialChange> {
     const generation = this.generation;
     this.active();
@@ -261,7 +263,7 @@ export class VaultClient {
     try {
       return {
         expectedRevision: profile.credentialRevision ?? 1,
-        profile: rewrapAccount(profile, verified, newPassword, newSecretKey),
+        profile: rewrapAccount(profile, verified, newPassword, newSecretKey, recoveryKey),
       };
     } finally {
       wipe(verified.boxPrivate);
@@ -303,6 +305,62 @@ export class VaultClient {
         'Credentials changed on the server, but the local cache could not be updated. Keep your new Emergency Kit and retry to update the cache.',
       );
     }
+  }
+  async recoverAccount(
+    email: string,
+    recoveryKey: string,
+    newPassword: string,
+    newSecretKey: string,
+  ): Promise<void> {
+    this.lock();
+    const generation = this.generation,
+      normalized = email.trim().toLowerCase();
+    await ready;
+    if (generation !== this.generation) throw new Error('Account recovery was interrupted.');
+    const profile = await this.request(
+      `/accounts/${encodeURIComponent(normalized)}`,
+      profileSchema,
+      {
+        auth: false,
+      },
+    );
+    if (generation !== this.generation) throw new Error('Account recovery was interrupted.');
+    let identity: Identity;
+    try {
+      identity = unlockAccountWithRecoveryKey(profile, recoveryKey);
+    } catch {
+      throw new Error(
+        'The Recovery Key is incorrect, or this account has no Recovery Key. Check your Emergency Kit.',
+      );
+    }
+    let next: Profile;
+    try {
+      next = rewrapAccount(profile, identity, newPassword, newSecretKey);
+    } finally {
+      wipe(identity.boxPrivate);
+      wipe(identity.signPrivate);
+    }
+    const change: CredentialChange = {
+      expectedRevision: profile.credentialRevision ?? 1,
+      profile: next,
+    };
+    let result: Profile;
+    try {
+      result = await this.request('/account/recovery', profileSchema, {
+        method: 'PUT',
+        body: credentialChangeSchema.parse(change),
+        auth: false,
+      });
+    } catch (error) {
+      if (error instanceof NetworkError)
+        throw new Error(
+          'Account recovery could not be confirmed and may have reached the server. Keep your Recovery Key and retry this recovery, or sign in with the new credentials.',
+        );
+      throw error;
+    }
+    if (canonical(result) !== canonical(next))
+      throw new Error('The server did not confirm account recovery. Retry with your Recovery Key.');
+    await this.login(email, newPassword, newSecretKey);
   }
   async sessions(): Promise<{ sessions: SessionView[]; total: number }> {
     const generation = this.generation,
@@ -363,12 +421,17 @@ export class VaultClient {
         JSON.stringify({ bundle: this.bundle, pending: this.pending, blobs: this.blobs }),
       );
   }
-  async register(email: string, password: string, secretKey: string): Promise<void> {
+  async register(
+    email: string,
+    password: string,
+    secretKey: string,
+    recoveryKey?: string,
+  ): Promise<string> {
     if (password.length < 12) throw new Error('Use a master password of at least 12 characters.');
     const generation = this.generation;
     await ready;
     if (generation !== this.generation) throw new Error('Account setup was interrupted.');
-    const account = createAccount(email, password, secretKey);
+    const account = createAccount(email, password, secretKey, recoveryKey);
     try {
       await this.request('/accounts', z.object({ id: z.string() }), {
         method: 'POST',
@@ -382,6 +445,7 @@ export class VaultClient {
       await this.persist();
       await this.authenticate();
       await this.createVault('Personal');
+      return account.recoveryKey;
     } catch (error) {
       if (this.identity !== account.identity) {
         wipe(account.identity.boxPrivate);

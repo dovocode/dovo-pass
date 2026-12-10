@@ -81,6 +81,44 @@ export function decryptJson<T>(
   }
 }
 export const generateSecretKey = (): string => `DP1-${encode(random())}`;
+export const generateRecoveryKey = (): string => `DR1-${encode(random())}`;
+export function deriveRecoveryKey(recoveryKey: string, salt: string): Uint8Array {
+  if (!/^DR1-[A-Za-z0-9_-]{43}$/.test(recoveryKey.trim()))
+    throw new Error('Enter the complete DR1 Recovery Key from your Emergency Kit.');
+  const secret = decode(recoveryKey.trim().slice(4));
+  try {
+    return sodium.crypto_pwhash(
+      32,
+      secret,
+      decode(salt),
+      KDF.operations,
+      KDF.memory,
+      sodium.crypto_pwhash_ALG_ARGON2ID13,
+    );
+  } finally {
+    wipe(secret);
+  }
+}
+function wrapIdentityForRecovery(
+  accountId: string,
+  identity: { boxPrivate: Uint8Array; signPrivate: Uint8Array },
+  recoveryKey: string,
+): { salt: string; identity: Cipher } {
+  const salt = encode(random(16)),
+    key = deriveRecoveryKey(recoveryKey, salt);
+  try {
+    return {
+      salt,
+      identity: encryptJson(
+        { boxPrivate: encode(identity.boxPrivate), signPrivate: encode(identity.signPrivate) },
+        key,
+        `account:${accountId}:recovery:v1`,
+      ),
+    };
+  } finally {
+    wipe(key);
+  }
+}
 export function deriveAccountKey(password: string, secretKey: string, salt: string): Uint8Array {
   if (!/^DP1-[A-Za-z0-9_-]{43}$/.test(secretKey.trim()))
     throw new Error('Enter the complete DP1 Secret Key from your Emergency Kit.');
@@ -158,7 +196,8 @@ export function createAccount(
   email: string,
   password: string,
   secretKey: string,
-): { profile: Profile; identity: Identity } {
+  recoveryKey: string = generateRecoveryKey(),
+): { profile: Profile; identity: Identity; recoveryKey: string } {
   const accountId = uuid(),
     salt = encode(random(16));
   const box = sodium.crypto_box_keypair(),
@@ -181,10 +220,17 @@ export function createAccount(
       boxPrivate: box.privateKey,
       signPrivate: sign.privateKey,
     };
-    const profile = { ...pub, salt, identity: encrypted, credentialRevision: 1 };
+    const profile = {
+      ...pub,
+      salt,
+      identity: encrypted,
+      recovery: wrapIdentityForRecovery(accountId, identity, recoveryKey),
+      credentialRevision: 1,
+    };
     return {
       profile: { ...profile, credentialSignature: signValue('account-profile', profile, identity) },
       identity,
+      recoveryKey: recoveryKey.trim(),
     };
   } finally {
     wipe(key);
@@ -225,6 +271,7 @@ export function rewrapAccount(
   identity: Identity,
   password: string,
   secretKey: string,
+  recoveryKey?: string,
 ): Profile {
   validateAccountProfile(profile);
   if (password.length < 12 || password.length > 1024)
@@ -246,6 +293,11 @@ export function rewrapAccount(
         key,
         `account:${id}:v1`,
       ),
+      ...(recoveryKey
+        ? { recovery: wrapIdentityForRecovery(id, identity, recoveryKey) }
+        : profile.recovery
+          ? { recovery: profile.recovery }
+          : {}),
       credentialRevision: (profile.credentialRevision ?? 1) + 1,
     };
     return { ...next, credentialSignature: signValue('account-profile', next, identity) };
@@ -253,31 +305,60 @@ export function rewrapAccount(
     wipe(key);
   }
 }
+function openIdentity(
+  profile: Profile,
+  plain: { boxPrivate: string; signPrivate: string },
+): Identity {
+  const boxPrivate = decode(plain.boxPrivate),
+    signPrivate = decode(plain.signPrivate);
+  const signPair = sodium.crypto_sign_seed_keypair(signPrivate.slice(0, 32));
+  const validSign = encode(signPair.publicKey) === profile.signKey;
+  wipe(signPair.privateKey);
+  if (!validBoxPair(decode(profile.boxKey), boxPrivate) || !validSign) {
+    wipe(boxPrivate);
+    wipe(signPrivate);
+    throw new Error('Account identity does not match its public keys.');
+  }
+  return {
+    public: {
+      id: profile.id,
+      email: profile.email,
+      boxKey: profile.boxKey,
+      signKey: profile.signKey,
+    },
+    boxPrivate,
+    signPrivate,
+  };
+}
 export function unlockAccount(profile: Profile, password: string, secretKey: string): Identity {
   validateAccountProfile(profile);
   const key = deriveAccountKey(password, secretKey, profile.salt);
   try {
-    const plain = decryptJson(profile.identity, key, `account:${profile.id}:v1`, identitySchema);
-    const boxPrivate = decode(plain.boxPrivate),
-      signPrivate = decode(plain.signPrivate);
-    const signPair = sodium.crypto_sign_seed_keypair(signPrivate.slice(0, 32));
-    const validSign = encode(signPair.publicKey) === profile.signKey;
-    wipe(signPair.privateKey);
-    if (!validBoxPair(decode(profile.boxKey), boxPrivate) || !validSign) {
-      wipe(boxPrivate);
-      wipe(signPrivate);
-      throw new Error('Account identity does not match its public keys.');
-    }
-    return {
-      public: {
-        id: profile.id,
-        email: profile.email,
-        boxKey: profile.boxKey,
-        signKey: profile.signKey,
-      },
-      boxPrivate,
-      signPrivate,
-    };
+    return openIdentity(
+      profile,
+      decryptJson(profile.identity, key, `account:${profile.id}:v1`, identitySchema),
+    );
+  } finally {
+    wipe(key);
+  }
+}
+export function unlockAccountWithRecoveryKey(profile: Profile, recoveryKey: string): Identity {
+  validateAccountProfile(profile);
+  if (!profile.recovery)
+    throw new Error(
+      'This account has no Recovery Key. Sign in with your master password and Secret Key.',
+    );
+  const key = deriveRecoveryKey(recoveryKey, profile.recovery.salt);
+  try {
+    return openIdentity(
+      profile,
+      decryptJson(
+        profile.recovery.identity,
+        key,
+        `account:${profile.id}:recovery:v1`,
+        identitySchema,
+      ),
+    );
   } finally {
     wipe(key);
   }

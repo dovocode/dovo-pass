@@ -16,7 +16,7 @@ pnpm dev
 
 Open <http://localhost:5173>. The API runs at <http://localhost:3001>; PostgreSQL is bound to localhost:54329. The database schema is initialized by the API. All defaults are for development. To override settings, export variables from [.env.example](.env.example) in your shell; the API does not automatically load `.env` files.
 
-Create an account, save its Emergency Kit and remember the master password. Use the same server, email, password and personal `DP1-…` Secret Key on every client. The server receives encrypted identity keys, never the password or Secret Key. Account recovery is not implemented yet.
+Create an account, save its Emergency Kit and remember the master password. Use the same server, email, password and personal `DP1-…` Secret Key on every client. The server receives encrypted identity keys, never the password or Secret Key. The Emergency Kit also contains a `DR1-…` Recovery Key: with it (and the server address and email) you can reset your master password and Secret Key if you lose both, without changing your account identity or vault contents. Treat the Recovery Key like a master password; losing it plus both sign-in factors still loses the account.
 
 ## Included flows
 
@@ -36,7 +36,7 @@ The shared web, desktop and Chrome vault uses a compact sidebar, item list and d
 
 ## Account credentials and server sessions
 
-Open **Account & security → Change password or Secret Key** on any vault client. Enter both current factors, choose a new password and optionally regenerate the personal Secret Key. To change only the Secret Key, enter the current password as the new password too. Review the prepared change, save the updated Emergency Kit and confirm that you have kept the key and remember the password before applying. The kit does not contain your master password. Changing credentials requires the API online and ends all other server sessions while preserving this session, vault contents, sharing identities and encrypted local drafts.
+Open **Account & security → Change password or Secret Key** on any vault client. Enter both current factors, choose a new password and optionally regenerate the personal Secret Key or generate a new Recovery Key (this also enables one for accounts created before Recovery Keys existed). To change only the Secret Key, enter the current password as the new password too. Review the prepared change, save the updated Emergency Kit and confirm that you have kept the key and remember the password before applying. The kit does not contain your master password. Changing credentials requires the API online and ends all other server sessions while preserving this session, vault contents, sharing identities and encrypted local drafts.
 
 The change re-encrypts the same account identity keys. It does **not** disable trusted device unlock, native credential-provider keys, agent grants or old offline caches/backups. Use the original factors for older exports. This is not lost-device revocation. If confirmation is interrupted, keep both kits and retry the same prepared change; an exact retry is safe. After closing or locking, sign in online with the new factors to confirm which profile is current.
 

@@ -36,6 +36,7 @@ import {
   VaultClient,
   ready,
   generateSecretKey,
+  generateRecoveryKey,
   generatePassword,
   uuid,
   templates,
@@ -226,10 +227,11 @@ function Auth({
   initialMode?: 'create' | 'login';
   clientName: string;
 }) {
-  const [mode, setMode] = useState<'create' | 'login'>(initialMode),
+  const [mode, setMode] = useState<'create' | 'login' | 'recover'>(initialMode),
     [email, setEmail] = useState(''),
     [password, setPassword] = useState(''),
     [secret, setSecret] = useState(''),
+    [recoveryKey, setRecoveryKey] = useState(''),
     [saved, setSaved] = useState(false),
     [api, setApi] = useState(defaultApiUrl),
     [busy, setBusy] = useState(false),
@@ -246,7 +248,10 @@ function Auth({
     void ready
       .then(() => {
         setPrepared(true);
-        if (initialMode === 'create') setSecret(generateSecretKey());
+        if (initialMode === 'create') {
+          setSecret(generateSecretKey());
+          setRecoveryKey(generateRecoveryKey());
+        }
       })
       .catch((e) => setError(errorMessage(e)));
     return () => {
@@ -255,9 +260,10 @@ function Auth({
       pendingClient.current = undefined;
     };
   }, []);
-  function changeMode(next: 'create' | 'login') {
+  function changeMode(next: 'create' | 'login' | 'recover') {
     setMode(next);
-    setSecret(next === 'create' && prepared ? generateSecretKey() : '');
+    setSecret(next !== 'login' && prepared ? generateSecretKey() : '');
+    setRecoveryKey(next === 'create' && prepared ? generateRecoveryKey() : '');
     setSaved(false);
     setPassword('');
     setError('');
@@ -276,12 +282,16 @@ function Auth({
       pendingClient.current = client;
       if (mode === 'create') {
         if (!saved) throw new Error('Save your Emergency Kit before creating your account.');
-        await client.register(email, password, secret);
+        await client.register(email, password, secret, recoveryKey);
+      } else if (mode === 'recover') {
+        if (!saved) throw new Error('Save your new Emergency Kit before recovering your account.');
+        await client.recoverAccount(email, recoveryKey, password, secret);
       } else await client.login(email, password, secret);
       if (operation !== attempt.current) throw new Error('Unlock was interrupted.');
       pendingClient.current = undefined;
       setPassword('');
       setSecret('');
+      setRecoveryKey('');
       onUnlock(client);
     } catch (e) {
       client?.lock();
@@ -351,11 +361,19 @@ function Auth({
       <main className="auth-main">
         <div className="auth-form">
           <div className="eyebrow">WELCOME TO DOVO PASS</div>
-          <h2>{mode === 'create' ? 'Create your account' : 'Unlock Dovo Pass'}</h2>
+          <h2>
+            {mode === 'create'
+              ? 'Create your account'
+              : mode === 'recover'
+                ? 'Recover your account'
+                : 'Unlock Dovo Pass'}
+          </h2>
           <p className="muted">
             {mode === 'create'
               ? 'Create your encrypted account to get started.'
-              : 'Unlock your private space with your account details.'}
+              : mode === 'recover'
+                ? 'Use your Recovery Key to choose a new master password and Secret Key. Your vault stays encrypted to the same account identity.'
+                : 'Unlock your private space with your account details.'}
           </p>
           <div className="tabs">
             <button
@@ -369,6 +387,12 @@ function Auth({
               className={mode === 'login' ? 'active' : ''}
             >
               Sign in
+            </button>
+            <button
+              onClick={() => changeMode('recover')}
+              className={mode === 'recover' ? 'active' : ''}
+            >
+              Recover
             </button>
           </div>
           <form onSubmit={(e) => void submit(e)}>
@@ -384,40 +408,61 @@ function Auth({
               />
             </label>
             <label>
-              Master password
+              {mode === 'recover' ? 'New master password' : 'Master password'}
               <input
                 required
-                minLength={mode === 'create' ? 12 : 1}
+                minLength={mode === 'login' ? 1 : 12}
                 type="password"
-                autoComplete={mode === 'create' ? 'new-password' : 'current-password'}
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'create' ? 'At least 12 characters' : 'Your master password'}
+                placeholder={mode === 'login' ? 'Your master password' : 'At least 12 characters'}
               />
             </label>
             <label>
-              Your personal Secret Key
+              {mode === 'recover' ? 'Your new personal Secret Key' : 'Your personal Secret Key'}
               <input
                 required
-                type={mode === 'create' ? 'text' : 'password'}
+                type={mode === 'login' ? 'password' : 'text'}
                 className="mono secret-key"
                 value={secret}
-                readOnly={mode === 'create'}
+                readOnly={mode !== 'login'}
                 onChange={(e) => setSecret(e.target.value)}
                 placeholder="DP1-…"
                 autoComplete="off"
                 spellCheck={false}
               />
             </label>
-            {mode === 'create' && (
+            {mode !== 'login' && (
+              <label>
+                {mode === 'recover' ? 'Recovery Key' : 'Your Recovery Key'}
+                <input
+                  required
+                  type={mode === 'recover' ? 'password' : 'text'}
+                  className="mono secret-key"
+                  value={recoveryKey}
+                  readOnly={mode === 'create'}
+                  onChange={(e) => setRecoveryKey(e.target.value)}
+                  placeholder="DR1-…"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+            )}
+            {mode !== 'login' && (
               <div className="kit">
                 <div className="kit-title">
                   <KeyRound size={17} />
-                  <strong>Keep your Secret Key safe</strong>
+                  <strong>
+                    {mode === 'recover'
+                      ? 'Save your new Emergency Kit'
+                      : 'Keep your Secret Key and Recovery Key safe'}
+                  </strong>
                 </div>
                 <p>
-                  You need this key and your master password on new devices. Dovo cannot recover
-                  them for you.
+                  {mode === 'recover'
+                    ? 'Save the new Secret Key now. Your Recovery Key stays the same unless you rotate it later in account settings.'
+                    : 'You need the Secret Key and your master password on new devices. If you lose both, the Recovery Key can reset them without exposing your vault to the server. Dovo cannot recover any of them for you.'}
                 </p>
                 <button
                   type="button"
@@ -426,7 +471,9 @@ function Auth({
                   onClick={() => {
                     void download(
                       'Dovo Pass Emergency Kit.txt',
-                      `DOVO PASS — EMERGENCY KIT\n\nServer: ${api}\nEmail: ${email}\nSecret Key: ${secret}\n\nKeep this document somewhere safe. Your master password is also required to unlock your account. Dovo cannot recover your vault if you lose your key and all authorized devices.\n`,
+                      mode === 'recover'
+                        ? `DOVO PASS — EMERGENCY KIT (RECOVERED)\n\nServer: ${api}\nEmail: ${email}\nSecret Key: ${secret}\nRecovery Key: ${recoveryKey}\n\nKeep this document somewhere safe. Your new master password is also required to unlock your account. Sign in with the new credentials after recovery completes.\n`
+                        : `DOVO PASS — EMERGENCY KIT\n\nServer: ${api}\nEmail: ${email}\nSecret Key: ${secret}\nRecovery Key: ${recoveryKey}\n\nKeep this document somewhere safe. Your master password is also required to unlock your account. If you lose your master password and Secret Key, the Recovery Key can reset them. Dovo cannot recover your vault if you lose every key in this kit.\n`,
                     ).catch((e) => setError(errorMessage(e)));
                   }}
                 >
@@ -439,7 +486,9 @@ function Auth({
                     checked={saved}
                     onChange={(e) => setSaved(e.target.checked)}
                   />
-                  I saved my Secret Key somewhere safe.
+                  {mode === 'recover'
+                    ? 'I saved my new Secret Key somewhere safe.'
+                    : 'I saved my Secret Key and Recovery Key somewhere safe.'}
                 </label>
               </div>
             )}
@@ -457,10 +506,14 @@ function Auth({
             )}
             <button className="button primary full" disabled={busy || !prepared}>
               {busy
-                ? 'Unlocking your private space…'
+                ? mode === 'recover'
+                  ? 'Recovering your account…'
+                  : 'Unlocking your private space…'
                 : mode === 'create'
                   ? 'Create my account'
-                  : 'Unlock Dovo Pass'}
+                  : mode === 'recover'
+                    ? 'Recover my account'
+                    : 'Unlock Dovo Pass'}
               {!busy && <ArrowUpRight size={17} />}
             </button>
             {device?.enabled && (

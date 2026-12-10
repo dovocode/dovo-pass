@@ -10,10 +10,12 @@ async function create(page: Page) {
   await page.getByLabel('Master password', { exact: true }).fill(password);
   const secret = await page.getByLabel('Your personal Secret Key', { exact: true }).inputValue();
   await expect(page.getByLabel('Your personal Secret Key', { exact: true })).toHaveValue(/^DP1-/);
+  const recoveryKey = await page.getByLabel('Your Recovery Key', { exact: true }).inputValue();
+  await expect(page.getByLabel('Your Recovery Key', { exact: true })).toHaveValue(/^DR1-/);
   await page.getByRole('checkbox').check();
   await page.getByRole('button', { name: 'Create my account', exact: true }).click();
   await expect(page.getByRole('heading', { name: /^All items/ })).toBeVisible();
-  return { email, password, secret };
+  return { email, password, secret, recoveryKey };
 }
 test('keeps search, navigation and item details usable on desktop, tablet and phone', async ({
   page,
@@ -168,6 +170,37 @@ test('reviews a new Emergency Kit, changes both account factors and unlocks the 
     ])
       expect(body).not.toContain(value);
   await context.setOffline(false);
+});
+test('recovers a locked-out account with the Recovery Key and rejects a wrong key', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const account = await create(page),
+    recoveredPassword = 'recovered browser master password';
+  await page.getByRole('button', { name: 'New item', exact: true }).click();
+  await page.getByLabel('Item type').selectOption('note');
+  await page.getByLabel('Title', { exact: true }).fill('Survives account recovery');
+  await page.getByRole('textbox', { name: 'Secure note', exact: true }).fill('RECOVERY-NOTE');
+  await page.getByRole('button', { name: 'Save securely', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Survives account recovery', exact: true }),
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Lock vault', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Recover', exact: true }).click();
+  await page.getByLabel('Email address', { exact: true }).fill(account.email);
+  await page.getByLabel('New master password', { exact: true }).fill(recoveredPassword);
+  await expect(page.getByLabel('Your new personal Secret Key', { exact: true })).toHaveValue(
+    /^DP1-/,
+  );
+  await page.getByRole('checkbox').check();
+  await page.getByLabel('Recovery Key', { exact: true }).fill(`DR1-${'A'.repeat(43)}`);
+  await page.getByRole('button', { name: 'Recover my account', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Recovery Key is incorrect');
+  await page.getByLabel('Recovery Key', { exact: true }).fill(account.recoveryKey);
+  await page.getByRole('button', { name: 'Recover my account', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /^All items/ })).toBeVisible();
+  await page.getByRole('button', { name: /Survives account recovery/ }).click();
+  await expect(page.getByText('RECOVERY-NOTE', { exact: true })).toBeVisible();
 });
 
 test('manages encrypted session names, ends individual and other sessions and permits explicit sign-in again', async ({

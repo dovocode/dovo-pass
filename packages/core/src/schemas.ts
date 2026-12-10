@@ -22,9 +22,11 @@ export const publicIdentitySchema = z
   })
   .strict();
 export type PublicIdentity = z.infer<typeof publicIdentitySchema>;
+export const recoverySchema = z.object({ salt: b64.length(22), identity: cipherSchema }).strict();
 export const profileSchema = publicIdentitySchema.extend({
   salt: b64.length(22),
   identity: cipherSchema,
+  recovery: recoverySchema.optional(),
   credentialRevision: z.number().int().positive().optional(),
   credentialSignature: signature.optional(),
 });

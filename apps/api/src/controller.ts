@@ -76,7 +76,11 @@ export class ApiController {
   }
   @Post('accounts') async register(@Body() body: unknown) {
     const p = registrationSchema.parse(body);
-    if (p.email !== p.email.trim().toLowerCase() || p.identity.data.length > 4000)
+    if (
+      p.email !== p.email.trim().toLowerCase() ||
+      p.identity.data.length > 4000 ||
+      (p.recovery && p.recovery.identity.data.length > 4000)
+    )
       throw new BadRequestException('Invalid account profile.');
     await ready;
     if ((p.credentialRevision ?? 1) !== 1)
@@ -229,6 +233,38 @@ export class ApiController {
       await db.query('DELETE FROM sessions WHERE account_id=$1 AND token_hash<>$2', [user, hash]);
       await db.query('DELETE FROM challenges WHERE account_id=$1', [user]);
       await this.store.audit(db, user, null, 'account.credentials_changed');
+      return next;
+    });
+  }
+  @Put('account/recovery') async recoverCredentials(@Body() body: unknown) {
+    const input = credentialChangeSchema.parse(body),
+      next = input.profile;
+    if (
+      next.identity.data.length > 4000 ||
+      (next.recovery && next.recovery.identity.data.length > 4000) ||
+      next.credentialRevision !== input.expectedRevision + 1
+    )
+      throw new BadRequestException('Invalid account recovery.');
+    return this.store.transaction(async (db) => {
+      const locked = await rows(db, 'SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [next.id]);
+      if (!locked.length) throw new NotFoundException('Account not found.');
+      const current = await this.store.account(next.id, db);
+      if (canonical(pub(next)) !== canonical(pub(current)))
+        throw new BadRequestException('Recovery must preserve the account identity.');
+      try {
+        validateAccountProfile(next);
+      } catch {
+        throw new BadRequestException('Invalid account credential signature.');
+      }
+      if (canonical(current) === canonical(next)) return current;
+      if ((current.credentialRevision ?? 1) !== input.expectedRevision)
+        throw new ConflictException(
+          'Account credentials changed elsewhere. Fetch the current profile and prepare a new recovery.',
+        );
+      await db.query('UPDATE accounts SET profile=$2 WHERE id=$1', [next.id, next]);
+      await db.query('DELETE FROM sessions WHERE account_id=$1', [next.id]);
+      await db.query('DELETE FROM challenges WHERE account_id=$1', [next.id]);
+      await this.store.audit(db, next.id, null, 'account.recovered');
       return next;
     });
   }

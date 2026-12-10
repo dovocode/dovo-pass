@@ -5,6 +5,9 @@ import {
   ready,
   uuid,
   generateSecretKey,
+  generateRecoveryKey,
+  rewrapAccount,
+  unlockAccountWithRecoveryKey,
   fingerprint,
   prepareImport,
   disposeImport,
@@ -552,4 +555,58 @@ suite('account credential changes and server sessions', () => {
       }
     },
   );
+  it('recovers the account with the Recovery Key, revokes sessions and rejects tampered or stale resets', async () => {
+    const secret = generateSecretKey(),
+      recoveryKey = generateRecoveryKey(),
+      email = `recover-${uuid()}@example.test`,
+      owner = new VaultClient(api!, cache(), false, 'Recovery owner session');
+    const usedRecoveryKey = await owner.register(email, password, secret, recoveryKey);
+    expect(usedRecoveryKey).toBe(recoveryKey);
+    const vaultId = owner.vaults[0]!.id,
+      fingerprintBefore = owner.accountFingerprint;
+    await owner.saveItem(vaultId, item());
+    // A wrong Recovery Key never reaches the server.
+    const wrong = new VaultClient(api!, cache());
+    await expect(
+      wrong.recoverAccount(email, generateRecoveryKey(), nextPassword, generateSecretKey()),
+    ).rejects.toThrow('Recovery Key is incorrect');
+    // A tampered signed profile is rejected by the unauthenticated endpoint.
+    const fetched = await (await fetch(`${api}/accounts/${encodeURIComponent(email)}`)).json();
+    const identity = unlockAccountWithRecoveryKey(fetched, recoveryKey),
+      tampered = rewrapAccount(fetched, identity, nextPassword, generateSecretKey());
+    wipe(identity.boxPrivate);
+    wipe(identity.signPrivate);
+    const badResponse = await fetch(`${api}/account/recovery`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 1,
+        profile: { ...tampered, salt: 'AAAAAAAAAAAAAAAAAAAAAA' },
+      }),
+    });
+    expect(badResponse.status).toBe(400);
+    // The real recovery resets both factors, preserves vault access and revokes old sessions.
+    const nextSecret = generateSecretKey(),
+      recovered = new VaultClient(api!, cache());
+    await recovered.recoverAccount(email, recoveryKey, nextPassword, nextSecret);
+    expect(recovered.profile.credentialRevision).toBe(2);
+    expect(recovered.accountFingerprint).toBe(fingerprintBefore);
+    expect(JSON.stringify(recovered.vaults)).toContain('PRIVATE-ACCOUNT-PASSPORT');
+    await expect(owner.sessions()).rejects.toThrow();
+    // Old factors no longer sign in; the new factors and the same Recovery Key do.
+    const stale = new VaultClient(api!, cache());
+    await expect(stale.login(email, password, secret)).rejects.toThrow();
+    const again = new VaultClient(api!, cache());
+    await again.login(email, nextPassword, nextSecret);
+    expect(again.profile.credentialRevision).toBe(2);
+    const secondNextSecret = generateSecretKey(),
+      retry = new VaultClient(api!, cache());
+    await retry.recoverAccount(
+      email,
+      recoveryKey,
+      'third master password for recovery',
+      secondNextSecret,
+    );
+    expect(retry.profile.credentialRevision).toBe(3);
+  });
 });

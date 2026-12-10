@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  generateRecoveryKey,
   generateSecretKey,
   type CredentialChange,
   type SessionView,
@@ -25,8 +26,13 @@ export function CredentialSettings({
     [newPassword, setNewPassword] = useState(''),
     [confirmation, setConfirmation] = useState(''),
     [regenerate, setRegenerate] = useState(false),
+    [rotateRecovery, setRotateRecovery] = useState(false),
     [saved, setSaved] = useState(false),
-    [prepared, setPrepared] = useState<{ change: CredentialChange; secret: string }>(),
+    [prepared, setPrepared] = useState<{
+      change: CredentialChange;
+      secret: string;
+      recoveryKey?: string;
+    }>(),
     [busy, setBusy] = useState(false),
     [attempted, setAttempted] = useState(false),
     [done, setDone] = useState(false),
@@ -49,14 +55,16 @@ export function CredentialSettings({
     setBusy(true);
     try {
       const secret = regenerate ? generateSecretKey() : currentSecret.trim();
+      const recoveryKey = rotateRecovery ? generateRecoveryKey() : undefined;
       const change = await client.prepareCredentialChange(
         currentPassword,
         currentSecret,
         newPassword,
         secret,
+        recoveryKey,
       );
       if (generation !== lifecycle.current || !client.unlocked) return;
-      setPrepared({ change, secret });
+      setPrepared({ change, secret, recoveryKey });
       setCurrentPassword('');
       setCurrentSecret('');
       setNewPassword('');
@@ -116,6 +124,9 @@ export function CredentialSettings({
               {regenerate
                 ? 'Your personal Secret Key will change.'
                 : 'Your personal Secret Key stays the same.'}{' '}
+              {prepared.recoveryKey
+                ? 'Your Recovery Key will change; save the new one in the kit. The old Recovery Key will stop working.'
+                : 'Your Recovery Key stays the same.'}{' '}
               Your master password is never included in the kit.
             </p>
             <button
@@ -125,7 +136,7 @@ export function CredentialSettings({
                 setError('');
                 void save(
                   'Dovo Pass Updated Emergency Kit.txt',
-                  `DOVO PASS — EMERGENCY KIT\n\nServer: ${client.apiUrl}\nEmail: ${client.profile.email}\nCredential revision: ${prepared.change.profile.credentialRevision}\nSecret Key: ${prepared.secret}\n\nYour new master password is also required. Keep both kits until Dovo Pass confirms the change. Older backups may still require older credentials.\n`,
+                  `DOVO PASS — EMERGENCY KIT\n\nServer: ${client.apiUrl}\nEmail: ${client.profile.email}\nCredential revision: ${prepared.change.profile.credentialRevision}\nSecret Key: ${prepared.secret}\n${prepared.recoveryKey ? `Recovery Key: ${prepared.recoveryKey}\n` : ''}\nYour new master password is also required. Keep both kits until Dovo Pass confirms the change. Older backups may still require older credentials.\n`,
                 ).catch((error: unknown) => setError(message(error)));
               }}
             >
@@ -138,7 +149,9 @@ export function CredentialSettings({
                 onChange={(event) => setSaved(event.target.checked)}
                 disabled={busy}
               />
-              I saved the updated Secret Key and remember the new master password.
+              {prepared.recoveryKey
+                ? 'I saved the updated Secret Key and Recovery Key and remember the new master password.'
+                : 'I saved the updated Secret Key and remember the new master password.'}
             </label>
             <button className="button full" onClick={() => void commit()} disabled={busy || !saved}>
               {busy
@@ -206,6 +219,15 @@ export function CredentialSettings({
                 disabled={busy}
               />
               Regenerate my personal Secret Key too
+            </label>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={rotateRecovery}
+                onChange={(event) => setRotateRecovery(event.target.checked)}
+                disabled={busy}
+              />
+              Also generate a new Recovery Key
             </label>
             <button className="button full" type="submit" disabled={busy}>
               {busy ? 'Preparing…' : 'Review credential change'}

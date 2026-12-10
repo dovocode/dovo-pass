@@ -4,7 +4,9 @@ import {
   createAccount,
   rewrapAccount,
   unlockAccount,
+  unlockAccountWithRecoveryKey,
   generateSecretKey,
+  generateRecoveryKey,
   validateAccountProfile,
   encryptSessionMetadata,
   decryptSessionMetadata,
@@ -66,6 +68,75 @@ describe('account credentials and session metadata', () => {
     expect(() => rewrapAccount(legacy, opened, password, 'bad-secret-key')).toThrow('DP1');
     wipe(opened.boxPrivate);
     wipe(opened.signPrivate);
+    wipe(account.identity.boxPrivate);
+    wipe(account.identity.signPrivate);
+  });
+  it('recovers the same identity with the Recovery Key and rejects wrong or tampered keys', () => {
+    const secret = generateSecretKey(),
+      account = createAccount('recovery@example.test', password, secret, generateRecoveryKey());
+    expect(account.profile.recovery).toBeDefined();
+    expect(JSON.stringify(account.profile)).not.toContain(account.recoveryKey);
+    const recovered = unlockAccountWithRecoveryKey(account.profile, account.recoveryKey);
+    expect(recovered.public).toEqual(account.identity.public);
+    expect(recovered.boxPrivate).toEqual(account.identity.boxPrivate);
+    expect(recovered.signPrivate).toEqual(account.identity.signPrivate);
+    // Recovery is a password/Secret Key reset, not an identity change.
+    const nextSecret = generateSecretKey(),
+      next = rewrapAccount(
+        account.profile,
+        recovered,
+        'recovered account test password',
+        nextSecret,
+      );
+    expect(next.recovery).toEqual(account.profile.recovery);
+    const reopened = unlockAccountWithRecoveryKey(next, account.recoveryKey);
+    expect(reopened.public).toEqual(account.identity.public);
+    expect(unlockAccount(next, 'recovered account test password', nextSecret).public).toEqual(
+      account.identity.public,
+    );
+    expect(() => unlockAccountWithRecoveryKey(next, generateRecoveryKey())).toThrow();
+    expect(() => unlockAccountWithRecoveryKey(next, secret)).toThrow('DR1');
+    const {
+      credentialRevision: _rev,
+      credentialSignature: _sig,
+      recovery: _rec,
+      ...legacyNoRecovery
+    } = next;
+    expect(() => unlockAccountWithRecoveryKey(legacyNoRecovery, account.recoveryKey)).toThrow(
+      'no Recovery Key',
+    );
+    expect(() =>
+      unlockAccountWithRecoveryKey(
+        {
+          ...next,
+          recovery: {
+            ...next.recovery!,
+            identity: {
+              ...next.recovery!.identity,
+              data: `A${next.recovery!.identity.data.slice(1)}`,
+            },
+          },
+        },
+        account.recoveryKey,
+      ),
+    ).toThrow('signature');
+    // Rotating the Recovery Key during a credential change replaces the old one.
+    const rotatedKey = generateRecoveryKey(),
+      rotated = rewrapAccount(
+        next,
+        reopened,
+        'rotated recovery account password',
+        nextSecret,
+        rotatedKey,
+      );
+    expect(() => unlockAccountWithRecoveryKey(rotated, account.recoveryKey)).toThrow();
+    expect(unlockAccountWithRecoveryKey(rotated, rotatedKey).public).toEqual(
+      account.identity.public,
+    );
+    for (const value of [recovered, reopened]) {
+      wipe(value.boxPrivate);
+      wipe(value.signPrivate);
+    }
     wipe(account.identity.boxPrivate);
     wipe(account.identity.signPrivate);
   });

@@ -27,6 +27,7 @@ import {
   ready,
   uuid,
   generateSecretKey,
+  generateRecoveryKey,
   generatePassword,
   templates,
   fingerprint,
@@ -217,11 +218,12 @@ export default function App() {
 function VaultApp() {
   const [client, setClient] = useState<VaultClient | null>(null),
     [vaults, setVaults] = useState<ViewVault[]>([]),
-    [mode, setMode] = useState<'login' | 'create'>('create'),
+    [mode, setMode] = useState<'login' | 'create' | 'recover'>('create'),
     [api, setApi] = useState(process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3001'),
     [email, setEmail] = useState(''),
     [password, setPassword] = useState(''),
     [secret, setSecret] = useState(''),
+    [recoveryKey, setRecoveryKey] = useState(''),
     [saved, setSaved] = useState(false),
     [biometric, setBiometric] = useState(false),
     [deviceAuthentication, setDeviceAuthentication] = useState({
@@ -297,7 +299,12 @@ function VaultApp() {
         }),
       )
       .catch((e) => setError(message(e)));
-    void ready.then(() => setSecret(generateSecretKey())).catch((e) => setError(message(e)));
+    void ready
+      .then(() => {
+        setSecret(generateSecretKey());
+        setRecoveryKey(generateRecoveryKey());
+      })
+      .catch((e) => setError(message(e)));
     void AsyncStorage.getItem('dovo-device-enabled')
       .then((value) => setBiometric(value === 'yes'))
       .catch((e) => setError(message(e)));
@@ -320,6 +327,7 @@ function VaultApp() {
     setTagFilter('');
     setPassword('');
     setSecret('');
+    setRecoveryKey('');
     setMode('login');
     setError('');
   }
@@ -369,6 +377,7 @@ function VaultApp() {
     setVaults(c.vaults);
     setPassword('');
     setSecret('');
+    setRecoveryKey('');
     setError('');
     lastActive.current = Date.now();
   }
@@ -384,7 +393,10 @@ function VaultApp() {
     try {
       if (mode === 'create') {
         if (!saved) throw new Error('Save your Emergency Kit first.');
-        await c.register(email, password, secret);
+        await c.register(email, password, secret, recoveryKey);
+      } else if (mode === 'recover') {
+        if (!saved) throw new Error('Save your new Emergency Kit first.');
+        await c.recoverAccount(email, recoveryKey, password, secret);
       } else await c.login(email, password, secret);
       if (attempt !== unlockAttempt.current) throw new Error('Unlock was interrupted.');
       unlocked(c);
@@ -442,24 +454,33 @@ function VaultApp() {
             </Text>
             <Text style={s.eyebrow}>YOUR PRIVATE SPACE</Text>
             <Text style={s.hero}>
-              {mode === 'create' ? 'Create your account' : 'Unlock Dovo Pass'}
+              {mode === 'create'
+                ? 'Create your account'
+                : mode === 'recover'
+                  ? 'Recover your account'
+                  : 'Unlock Dovo Pass'}
             </Text>
             <Text style={s.muted}>
-              Passwords, notes, and important documents. Encrypted on your device.
+              {mode === 'recover'
+                ? 'Use your Recovery Key to choose a new master password and Secret Key.'
+                : 'Passwords, notes, and important documents. Encrypted on your device.'}
             </Text>
             <View style={s.chips}>
-              {(['create', 'login'] as const).map((m) => (
+              {(['create', 'login', 'recover'] as const).map((m) => (
                 <Pressable
                   key={m}
                   onPress={() => {
                     setMode(m);
-                    setSecret(m === 'create' ? generateSecretKey() : '');
+                    setSecret(m !== 'login' ? generateSecretKey() : '');
+                    setRecoveryKey(m === 'create' ? generateRecoveryKey() : '');
                     setSaved(false);
                     setError('');
                   }}
                   style={[s.chip, mode === m && s.chipActive]}
                 >
-                  <Text style={s.chipText}>{m === 'create' ? 'Create account' : 'Sign in'}</Text>
+                  <Text style={s.chipText}>
+                    {m === 'create' ? 'Create account' : m === 'recover' ? 'Recover' : 'Sign in'}
+                  </Text>
                 </Pressable>
               ))}
             </View>
@@ -469,20 +490,42 @@ function VaultApp() {
               onChangeText={setEmail}
               placeholder="you@example.com"
             />
-            <Input label="Master password" value={password} onChangeText={setPassword} secret />
             <Input
-              label="Personal Secret Key"
+              label={mode === 'recover' ? 'New master password' : 'Master password'}
+              value={password}
+              onChangeText={setPassword}
+              secret
+            />
+            <Input
+              label={mode === 'recover' ? 'New personal Secret Key' : 'Personal Secret Key'}
               value={secret}
               onChangeText={setSecret}
               secret={mode === 'login'}
               editable={mode === 'login'}
             />
             {mode === 'create' && (
+              <Input
+                label="Recovery Key"
+                value={recoveryKey}
+                onChangeText={setRecoveryKey}
+                editable={false}
+              />
+            )}
+            {mode === 'recover' && (
+              <Input
+                label="Recovery Key (DR1-…)"
+                value={recoveryKey}
+                onChangeText={setRecoveryKey}
+                secret
+              />
+            )}
+            {mode !== 'login' && (
               <View style={s.card}>
                 <Text style={s.cardTitle}>Save your Emergency Kit</Text>
                 <Text style={s.muted}>
-                  Your Secret Key and master password are needed on new devices. Dovo cannot recover
-                  them.
+                  {mode === 'recover'
+                    ? 'Save the new Secret Key now. Your Recovery Key stays the same unless you rotate it later in account settings.'
+                    : 'Your Secret Key and master password are needed on new devices. If you lose both, the Recovery Key can reset them. Dovo cannot recover them.'}
                 </Text>
                 <Button
                   secondary
@@ -490,7 +533,9 @@ function VaultApp() {
                     void act(async () => {
                       await shareFile(
                         'Dovo Pass Emergency Kit.txt',
-                        `DOVO PASS EMERGENCY KIT\nServer: ${api}\nEmail: ${email}\nSecret Key: ${secret}\n\nKeep this file safe. Your master password is also required.\n`,
+                        mode === 'recover'
+                          ? `DOVO PASS EMERGENCY KIT (RECOVERED)\nServer: ${api}\nEmail: ${email}\nSecret Key: ${secret}\nRecovery Key: ${recoveryKey}\n\nKeep this file safe. Your new master password is also required.\n`
+                          : `DOVO PASS EMERGENCY KIT\nServer: ${api}\nEmail: ${email}\nSecret Key: ${secret}\nRecovery Key: ${recoveryKey}\n\nKeep this file safe. Your master password is also required. If you lose your master password and Secret Key, the Recovery Key can reset them.\n`,
                       );
                     })
                   }
@@ -502,7 +547,12 @@ function VaultApp() {
                   accessibilityRole="checkbox"
                   accessibilityState={{ checked: saved }}
                 >
-                  <Text style={s.link}>{saved ? '☑' : '☐'} I saved my Secret Key safely</Text>
+                  <Text style={s.link}>
+                    {saved ? '☑' : '☐'}{' '}
+                    {mode === 'recover'
+                      ? 'I saved my new Secret Key safely'
+                      : 'I saved my Secret Key and Recovery Key safely'}
+                  </Text>
                 </Pressable>
               </View>
             )}
@@ -513,7 +563,15 @@ function VaultApp() {
               </Text>
             )}
             <Button disabled={busy || !secret} onPress={() => void act(signin)}>
-              {busy ? 'Unlocking…' : mode === 'create' ? 'Create my account' : 'Unlock vault'}
+              {busy
+                ? mode === 'recover'
+                  ? 'Recovering…'
+                  : 'Unlocking…'
+                : mode === 'create'
+                  ? 'Create my account'
+                  : mode === 'recover'
+                    ? 'Recover my account'
+                    : 'Unlock vault'}
             </Button>
             {biometric && (
               <Button secondary disabled={busy} onPress={() => void act(deviceUnlock)}>
@@ -1136,8 +1194,13 @@ function CredentialSettings({
     [newPassword, setNewPassword] = useState(''),
     [confirmation, setConfirmation] = useState(''),
     [regenerate, setRegenerate] = useState(false),
+    [rotateRecovery, setRotateRecovery] = useState(false),
     [saved, setSaved] = useState(false),
-    [prepared, setPrepared] = useState<{ change: CredentialChange; secret: string }>(),
+    [prepared, setPrepared] = useState<{
+      change: CredentialChange;
+      secret: string;
+      recoveryKey?: string;
+    }>(),
     [busy, setBusy] = useState(false),
     [attempted, setAttempted] = useState(false),
     [done, setDone] = useState(false),
@@ -1159,14 +1222,16 @@ function CredentialSettings({
     setBusy(true);
     try {
       const secret = regenerate ? generateSecretKey() : currentSecret.trim();
+      const recoveryKey = rotateRecovery ? generateRecoveryKey() : undefined;
       const change = await client.prepareCredentialChange(
         currentPassword,
         currentSecret,
         newPassword,
         secret,
+        recoveryKey,
       );
       if (generation !== lifecycle.current || !client.unlocked) return;
-      setPrepared({ change, secret });
+      setPrepared({ change, secret, recoveryKey });
       setCurrentPassword('');
       setCurrentSecret('');
       setNewPassword('');
@@ -1225,6 +1290,9 @@ function CredentialSettings({
             {regenerate
               ? 'Your personal Secret Key will change.'
               : 'Your personal Secret Key stays the same.'}{' '}
+            {prepared.recoveryKey
+              ? 'Your Recovery Key will change; save the new one in the kit.'
+              : 'Your Recovery Key stays the same.'}{' '}
             Your master password is never included in the kit.
           </Text>
           <Button
@@ -1234,7 +1302,7 @@ function CredentialSettings({
               setError('');
               void shareFile(
                 'Dovo Pass Updated Emergency Kit.txt',
-                `DOVO PASS — EMERGENCY KIT\n\nServer: ${client.apiUrl}\nEmail: ${client.profile.email}\nCredential revision: ${prepared.change.profile.credentialRevision}\nSecret Key: ${prepared.secret}\n\nYour new master password is also required. Keep both kits until Dovo Pass confirms the change. Older backups may still require older credentials.\n`,
+                `DOVO PASS — EMERGENCY KIT\n\nServer: ${client.apiUrl}\nEmail: ${client.profile.email}\nCredential revision: ${prepared.change.profile.credentialRevision}\nSecret Key: ${prepared.secret}\n${prepared.recoveryKey ? `Recovery Key: ${prepared.recoveryKey}\n` : ''}\nYour new master password is also required. Keep both kits until Dovo Pass confirms the change. Older backups may still require older credentials.\n`,
               ).catch((error: unknown) => setError(message(error)));
             }}
           >
@@ -1247,8 +1315,10 @@ function CredentialSettings({
             onPress={() => setSaved(!saved)}
           >
             <Text style={s.muted}>
-              {saved ? '☑' : '☐'} I saved the updated Secret Key and remember the new master
-              password.
+              {saved ? '☑' : '☐'}{' '}
+              {prepared.recoveryKey
+                ? 'I saved the updated Secret Key and Recovery Key and remember the new master password.'
+                : 'I saved the updated Secret Key and remember the new master password.'}
             </Text>
           </Pressable>
           <Button onPress={() => void commit()} disabled={busy || !saved}>
@@ -1293,6 +1363,16 @@ function CredentialSettings({
           >
             <Text style={s.muted}>
               {regenerate ? '☑' : '☐'} Regenerate my personal Secret Key too
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: rotateRecovery }}
+            disabled={busy}
+            onPress={() => setRotateRecovery(!rotateRecovery)}
+          >
+            <Text style={s.muted}>
+              {rotateRecovery ? '☑' : '☐'} Also generate a new Recovery Key
             </Text>
           </Pressable>
           <Button
